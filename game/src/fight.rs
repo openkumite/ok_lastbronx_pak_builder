@@ -1,12 +1,12 @@
 //! Local 60 Hz matches. Resolve both players against the same positions so simultaneous attacks can trade.
-use crate::moves::{Attack, STYLES, Style};
+use crate::moves::{Attack, STYLES, Style, Travel, travel};
 use glam::Vec2;
 use kumite_sdk::{Input, Key, button::*};
 
-pub const CLOCK: u16 = 60 * 60;
+pub const CLOCK: u16 = 30 * 60;
 const READY: u16 = 80;
 const GAP: f32 = 0.85;
-const RADIUS: f32 = 4.5;
+pub const RADIUS: f32 = 4.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -25,23 +25,6 @@ pub enum Action {
     Attack(Attack),
     Hit,
     Down,
-}
-
-impl Action {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Idle => "Ready",
-            Self::Step(_) => "Moving",
-            Self::Block(false) => "Guard",
-            Self::Block(true) => "Low guard",
-            Self::Attack(Attack::Strike) => "Strike",
-            Self::Attack(Attack::Kick) => "Kick",
-            Self::Attack(Attack::Sweep) => "Sweep",
-            Self::Attack(Attack::Power) => "Power",
-            Self::Hit => "Hit",
-            Self::Down => "Down",
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +57,14 @@ impl Player {
     pub fn style(self) -> &'static Style {
         &STYLES[self.fighter]
     }
+    pub fn reset_motion(&mut self, pos: Vec2) {
+        self.pos = pos;
+        self.action = Action::Idle;
+        self.frame = 0;
+        self.buffer = None;
+        self.combo = 0;
+        self.chain = 0;
+    }
     fn set(&mut self, action: Action) {
         if self.action != action {
             self.frame = 0;
@@ -100,7 +91,7 @@ impl Player {
             self.buffer = self.buffer.filter(|(_, n)| *n > 1).map(|(a, n)| (a, n - 1));
         }
     }
-    fn advance(&mut self, pad: u16, axis: Vec2, sign: f32) {
+    fn advance(&mut self, pad: u16, axis: Vec2, sign: f32, tracks: &Travel) {
         self.frame = self.frame.wrapping_add(1);
         self.chain = self.chain.saturating_sub(1);
         if self.chain == 0 {
@@ -111,17 +102,11 @@ impl Player {
             Action::Hit if self.frame < 16 => return,
             Action::Attack(a) => {
                 let m = self.style().attack(a);
-                if self.frame < m.startup {
-                    let travel = match a {
-                        Attack::Power => 0.64,
-                        Attack::Sweep => 0.27,
-                        _ => 0.31,
-                    };
-                    self.pos += self.locked * (travel / m.startup as f32);
-                }
+                let track = &tracks[a as usize];
+                self.pos += self.locked.rotate(travel(track, self.frame as usize, sign));
                 let cancel =
                     a == Attack::Strike && self.combo > 0 && self.buffer.is_some() && self.frame >= m.startup + 6;
-                if self.frame < m.startup + m.recovery && !cancel {
+                if usize::from(self.frame) < track.len() && !cancel {
                     return;
                 }
             }
@@ -137,9 +122,16 @@ impl Player {
             let held = |bit| f32::from(u8::from(pad & bit != 0));
             let forward = sign * (held(RIGHT) - held(LEFT));
             let side = sign * (held(DOWN) - held(UP));
-            let speed = if forward > 0. { 0.047 } else { 0.036 };
-            self.pos += axis * (forward * speed) + axis.perp() * (side * 0.038);
             self.set(if forward == 0. && side == 0. { Action::Idle } else { Action::Step(forward >= 0.) });
+            if forward != 0. {
+                let path = &tracks[4 + usize::from(forward > 0.)];
+                let cycle = path.len() - 1;
+                let frame = usize::from(self.frame);
+                if frame > 0 {
+                    self.pos += axis.rotate(travel(path, 1 + (frame - 1) % cycle, sign));
+                }
+            }
+            self.pos += axis.perp() * (side * 0.038);
         }
     }
 }
@@ -168,9 +160,12 @@ pub struct Fight {
     pub impact: Option<Impact>,
     pub round: u16,
     pub ticks: u32,
-    previous: [u16; 2],
+    pub previous: [u16; 2],
+    travel: [Travel; 2],
+    pub throws: [Vec<crate::grapple::Pair>; 2],
+    pub grapple: Option<crate::grapple::Grapple>,
     freeze: u8,
-    quiet: u16,
+    pub quiet: u16,
     seed: u32,
     cpu: [u16; 2],
     think: [u8; 2],
@@ -188,15 +183,18 @@ pub enum Event {
 }
 
 impl Fight {
-    pub fn new(mode: Mode, ids: [usize; 2]) -> Self {
+    pub fn new(mode: Mode, ids: [usize; 2], travel: [Travel; 2]) -> Self {
         Self {
             mode,
+            travel,
             players: [Player::new(ids[0], -1.23), Player::new(ids[1], 1.23)],
             phase: if mode == Mode::Practice { Phase::Play } else { Phase::Ready(READY) },
             wins: [0; 2],
             time: CLOCK,
             paused: false,
             previous: [0; 2],
+            throws: Default::default(),
+            grapple: None,
             freeze: 0,
             impact: None,
             round: 1,
@@ -228,7 +226,9 @@ impl Fight {
         let gap = a.pos.distance(b.pos);
         let approach = if i == 0 { RIGHT } else { LEFT };
         self.think[i] = 8 + (r % 9) as u8;
-        self.cpu[i] = if gap > 1.82 {
+        self.cpu[i] = if gap < 1.3 && r < 9 {
+            5
+        } else if gap > 1.82 {
             approach
         } else if matches!(b.action, Action::Attack(_)) && r < 39 {
             4 | if r < 13 { DOWN } else { 0 }
@@ -252,7 +252,7 @@ impl Fight {
         };
         self.cpu[i]
     }
-    fn space(&mut self) {
+    pub fn space(&mut self) {
         let axis = self.axis();
         let [a, b] = &mut self.players;
         let push = (GAP - a.pos.distance(b.pos)).max(0.) * 0.5;
@@ -319,7 +319,8 @@ impl Fight {
         sound
     }
     fn next_round(&mut self) {
-        let mut next = Self::new(self.mode, self.players.map(|p| p.fighter));
+        let mut next = Self::new(self.mode, self.players.map(|p| p.fighter), std::mem::take(&mut self.travel));
+        next.throws = std::mem::take(&mut self.throws);
         next.wins = self.wins;
         next.round = self.round.saturating_add(1);
         next.seed = self.seed;
@@ -348,7 +349,9 @@ impl Fight {
         }
         if self.paused {
             if key(Key::Button(2)) {
-                *self = Self::new(self.mode, self.players.map(|p| p.fighter));
+                let throws = std::mem::take(&mut self.throws);
+                *self = Self::new(self.mode, self.players.map(|p| p.fighter), std::mem::take(&mut self.travel));
+                self.throws = throws;
             }
             return Event::None;
         }
@@ -393,20 +396,26 @@ impl Fight {
             Mode::Versus => {}
             _ => pads[1] = self.ai(1),
         }
-        for (i, pad) in pads.into_iter().enumerate() {
-            let press = pad & !self.previous[i];
-            // Keep short button presses made during the impact freeze.
-            self.players[i].queue(pad, press, self.freeze > 0);
-        }
-        self.previous = pads;
-        if self.freeze > 0 {
-            self.freeze -= 1;
-            return Event::None;
-        }
-        self.players[0].advance(pads[0], axis, 1.);
-        self.players[1].advance(pads[1], -axis, -1.);
-        self.space();
-        let event = self.contact();
+        let grab = if self.freeze == 0 { self.grab(pads) } else { None };
+        let event = if let Some(event) = grab {
+            self.previous = pads;
+            event
+        } else {
+            for (i, pad) in pads.into_iter().enumerate() {
+                let press = pad & !self.previous[i];
+                // Keep short button presses made during the impact freeze.
+                self.players[i].queue(pad, press, self.freeze > 0);
+            }
+            self.previous = pads;
+            if self.freeze > 0 {
+                self.freeze -= 1;
+                return Event::None;
+            }
+            self.players[0].advance(pads[0], axis, 1., &self.travel[0]);
+            self.players[1].advance(pads[1], -axis, -1., &self.travel[1]);
+            self.space();
+            self.contact()
+        };
         if self.mode == Mode::Practice {
             self.quiet = self.quiet.saturating_add(1);
             if self.quiet > 120 {
@@ -415,6 +424,7 @@ impl Fight {
         } else {
             self.time = self.time.saturating_sub(1);
             if self.time == 0 || self.players.iter().any(|p| p.hp == 0) {
+                self.grapple = None;
                 self.phase = Phase::Result(0);
                 for p in &mut self.players {
                     p.set(if p.hp == 0 { Action::Down } else { Action::Idle });

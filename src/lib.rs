@@ -1,5 +1,10 @@
 //! Both front ends use the full Saturn disc. The ISO directory, game files and CD audio
 //! span different tracks, so passing just the first data track loses most of the game.
+#[path = "../game/src/banks.rs"]
+mod banks;
+mod motion;
+mod rail;
+mod screens;
 use anyhow::{Result, ensure};
 use ok_lastbronx_converter::pack;
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources, Vfs};
@@ -12,7 +17,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Last Bronx",
     version: env!("CARGO_PKG_VERSION"),
-    data: pack::FORMAT as u32,
+    data: 3,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
@@ -22,7 +27,7 @@ pub const GAME: Game = Game {
         required: true,
         kind: InputKind::Image,
         types: &[],
-        bytes: 415_000_000,
+        bytes: 416_000_000,
         optional: &[
             Part { id: MUSIC, name: "CD music", bytes: 203_000_000 },
             Part { id: MOVIES, name: "Original AVI files (archive only)", bytes: 48_000_000 },
@@ -77,6 +82,19 @@ impl PakBuilder for LastBronx {
         if !movies {
             index["movies"] = serde_json::json!([]);
         }
+        (job.log)("[lastbronx] Decoding title, selection and battle graphics");
+        let mut source = pack::open(&disc)?;
+        let (atlas, rects) = screens::atlas(&mut source)?;
+        let (throws, travel) = motion::read(&mut source)?;
+        index["throws"] = throws;
+        index["travel"] = travel;
+        for (i, barrier) in rail::read(&mut source)?.iter().enumerate() {
+            let file = format!("arenas/ST{}_rail.png", i + 1);
+            files.write(&file, barrier)?;
+            index["arenas"][i]["rail"] = format!("assets/{file}").into();
+        }
+        files.write("screens.png", &atlas)?;
+        index["sprites"] = rects;
         files.write("manifest.json", &serde_json::to_vec(&index)?)?;
         (job.log)("[lastbronx] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;

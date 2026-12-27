@@ -5,6 +5,7 @@ use ok_lastbronx_pak_builder::{GAME, LastBronx};
 use ok_pak_common::builder::{Files, InputKind, PakBuilder, Source, Sources};
 use ok_pak_common::cli::build_file;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::BufReader,
@@ -29,7 +30,7 @@ fn advertises_one_disc_and_embeds_the_sdk_game() {
     let [disc] = game.inputs else { panic!("one disc") };
     assert_eq!((game.id, disc.id, disc.required, disc.kind), ("lastbronx", "lastbronx", true, InputKind::Image));
     assert_eq!(game.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(game.data, ok_lastbronx_converter::pack::FORMAT as u32);
+    assert_eq!(game.data, 3);
     assert_eq!(disc.optional.iter().map(|p| p.id).collect::<Vec<_>>(), ["music", "movies"]);
     let wasm = LastBronx.logic();
     assert!(wasm.starts_with(b"\0asm"));
@@ -75,6 +76,14 @@ fn verify(path: &Path, music: bool, movies: bool) -> Result<()> {
     assert_eq!(index["source"], "MK-81078");
     assert_eq!(index["pack"], GAME.id);
     let names = pak.names()?;
+    assert!(names.iter().any(|n| n == "assets/screens.png"));
+    let atlas = image::load_from_memory_with_format(&pak.read("assets/screens.png")?, image::ImageFormat::Png)?;
+    let tiles: std::collections::BTreeMap<String, [u32; 4]> = serde_json::from_value(index["sprites"].clone())?;
+    let [_, _, w, h] = tiles["title"];
+    assert_eq!([w, h], [704, 448]);
+    for (name, [x, y, w, h]) in tiles {
+        assert!(w > 0 && h > 0 && x + w <= atlas.width() && y + h <= atlas.height(), "{name}");
+    }
     assert!(!names.iter().any(|p| p.starts_with("assets/raw/") || p.starts_with("assets/assets/")));
     for (folder, count) in [
         ("models", 27),
@@ -92,6 +101,10 @@ fn verify(path: &Path, music: bool, movies: bool) -> Result<()> {
     let rows = |name: &str| index[name].as_array().unwrap();
     assert_eq!(rows("fighters").len(), 9);
     assert_eq!(rows("arenas").len(), 9);
+    assert_eq!(rows("throws").len(), 9);
+    for bank in rows("throws") {
+        assert_eq!(bank.as_array().unwrap().len(), 3);
+    }
     assert_eq!(rows("music").len(), if music { 22 } else { 0 });
     assert_eq!(rows("movies").len(), if movies { 10 } else { 0 });
     assert_eq!(rows("resources").len(), rows("movies").len());
@@ -143,7 +156,7 @@ fn render_with_openkumite() -> Result<()> {
         let path = temp.path().join(format!("{ticks}.png"));
         let result = std::process::Command::new(&engine)
             .arg(&pak)
-            .args(["--size", "960x640", "--frames", ticks, "--pads", pads, "--shot"])
+            .args(["--size", "704x480", "--frames", ticks, "--pads", pads, "--shot"])
             .arg(&path)
             .env("OPENKUMITE_SAVE_DIR", temp.path())
             .output()?;
@@ -153,6 +166,16 @@ fn render_with_openkumite() -> Result<()> {
         Ok(bytes)
     };
     let title = render("19", "0")?;
+    // Hash the native RGBA raster, independent of PNG encoder and metadata.
+    let raster = image::load_from_memory_with_format(&title, image::ImageFormat::Png)?.to_rgba8();
+    assert_eq!(raster.dimensions(), (704, 480));
+    assert_eq!(
+        Sha256::digest(raster.as_raw()).as_slice(),
+        &[
+            0x9c, 0x62, 0x4f, 0xba, 0xd5, 0xa1, 0xa1, 0x0f, 0x0b, 0x80, 0x48, 0x7a, 0x08, 0xf0, 0x1a, 0xe4, 0x3f, 0x94,
+            0x05, 0xec, 0x80, 0x6f, 0x2c, 0xa6, 0xae, 0x87, 0x8d, 0x92, 0x64, 0xaa, 0x5e, 0x07
+        ]
+    );
     let battle = render("137", "8,0,1")?;
     let pause = render("202", "8,0,1,256")?;
     assert!(title != battle && pause != battle);

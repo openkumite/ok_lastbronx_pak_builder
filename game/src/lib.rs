@@ -1,6 +1,10 @@
 //! Last Bronx for OpenKumite. All assets come from the player's own Saturn disc.
+mod banks;
 mod fight;
+mod grapple;
 mod moves;
+mod scenery;
+mod screens;
 mod ui;
 mod view;
 
@@ -10,6 +14,8 @@ use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, SoundFile, button};
 use serde::Deserialize;
 
 const COUNT: usize = 9;
+// Portrait positions follow SEL_NA, independent of the converter's model order.
+const GRID: [usize; 8] = [4, 1, 6, 2, 7, 0, 3, 5];
 const MENU: [&str; 5] = ["ARCADE", "VS CPU", "VS PLAYER", "PRACTICE", "MOTION GALLERY"];
 const MODES: [Mode; 4] = [Mode::Arcade, Mode::Solo, Mode::Versus, Mode::Practice];
 const ART: [&str; COUNT] = ["YOKO", "JOE", "NAGI", "KURO", "YUSA", "TOM", "LISA", "ZAI", "RED"];
@@ -22,6 +28,9 @@ struct Catalog {
     fighters: Vec<Fighter>,
     arenas: Vec<Arena>,
     images: Vec<Picture>,
+    throws: [Vec<grapple::Pair>; COUNT],
+    travel: [moves::Travel; COUNT],
+    sprites: std::collections::BTreeMap<String, [u32; 4]>,
 }
 #[derive(Deserialize)]
 struct Picture {
@@ -30,18 +39,17 @@ struct Picture {
 #[derive(Deserialize)]
 struct Fighter {
     code: String,
-    name: String,
     weapon: String,
     models: Vec<Model>,
 }
 #[derive(Deserialize)]
 struct Model {
-    name: String,
     file: String,
     clips: Vec<(String, u32)>,
 }
 #[derive(Deserialize)]
 struct Arena {
+    rail: String,
     name: String,
     file: String,
 }
@@ -59,6 +67,19 @@ impl Catalog {
                 f.code == code && f.models.len() == 3 && f.models.iter().all(|m| !m.clips.is_empty()),
                 "Incomplete fighter {code}"
             );
+        }
+        ensure!(
+            c.throws.iter().all(|v| v.len() == 3 && v.iter().all(grapple::Pair::valid)),
+            "Invalid paired motion data"
+        );
+        for (i, ids) in banks::TRAVEL.iter().enumerate() {
+            for (&n, path) in ids.iter().zip(&c.travel[i]) {
+                let clip = c.fighters[i].models[0].clips.get(n as usize);
+                ensure!(
+                    (2..=360).contains(&path.len()) && clip.is_some_and(|(_, frames)| *frames as usize == path.len()),
+                    "Invalid motion track"
+                );
+            }
         }
         Ok(c)
     }
@@ -81,6 +102,7 @@ struct Pick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Title,
+    Mode,
     Select(usize),
     Arena,
     Battle,
@@ -90,6 +112,7 @@ enum Page {
 
 struct Bronx {
     data: Catalog,
+    sprites: screens::Sprites,
     view: view::View,
     page: Page,
     cursor: usize,
@@ -100,6 +123,8 @@ struct Bronx {
     bout: usize,
     clip: usize,
     paused: bool,
+    pause_choice: usize,
+    tag_held: bool,
     yaw: f32,
     zoom: f32,
     track: u8,
@@ -118,22 +143,26 @@ fn play(file: &str, volume: f32) {
 
 impl Bronx {
     fn open() -> Result<Self> {
-        let data = Catalog::load()?;
+        let mut data = Catalog::load()?;
+        let sprites = screens::Sprites::load(std::mem::take(&mut data.sprites))?;
         for i in 0..8 {
             view::image(20 + i, &format!("assets/vfx/{:02}.png", 14 + 2 * i))?;
         }
         Ok(Self {
             data,
+            sprites,
             view: Default::default(),
             page: Page::Title,
             cursor: 0,
-            picks: [Pick::default(), Pick { id: 4, costume: 0 }],
+            picks: [Pick { id: 4, costume: 0 }, Pick { id: 1, costume: 0 }],
             arena: 0,
             clock: 0,
             game: None,
             bout: 0,
             clip: 0,
             paused: false,
+            pause_choice: 0,
+            tag_held: false,
             yaw: -0.65,
             zoom: 3.9,
             track: 0,
@@ -142,9 +171,9 @@ impl Bronx {
     }
     fn music(&mut self) {
         let track = match self.page {
-            Page::Battle => 5 + self.arena as u8,
+            Page::Battle => [6, 7, 8, 9, 10, 5, 11, 12, 13][self.arena],
             Page::Ending(_) => 17,
-            Page::Title => 3,
+            Page::Title | Page::Mode => 3,
             _ => 4,
         };
         if track == self.track {
@@ -175,22 +204,57 @@ impl Bronx {
         if mode == Mode::Arcade {
             // Each opponent once, Red Eye last unless the player chose him.
             let hero = self.picks[0].id;
-            let id = (0..COUNT).filter(|&i| i != hero).nth(self.bout).unwrap_or(8);
+            let id = [5, 0, 1, 2, 3, 4, 6, 7, 8].into_iter().filter(|&i| i != hero).nth(self.bout).unwrap_or(8);
             self.picks[1] = Pick { id, costume: 0 };
             self.arena = id;
         }
         if self.picks[0] == self.picks[1] {
             self.picks[1].costume = (self.picks[0].costume + 1) % 3;
         }
-        self.game = Some(Fight::new(mode, self.picks.map(|p| p.id)));
+        if mode == Mode::Solo || mode == Mode::Demo {
+            self.cursor = 1;
+        }
+        let mut fight = Fight::new(mode, self.picks.map(|p| p.id), self.picks.map(|p| self.data.travel[p.id].clone()));
+        fight.throws = self.picks.map(|p| self.data.throws[p.id].clone());
+        self.game = Some(fight);
         sdk::share_keyboard(mode == Mode::Versus);
         self.go(Page::Battle);
     }
     fn battle(&mut self, input: &Input) {
         let Some(game) = &mut self.game else { return };
+        if game.paused {
+            if let Some(&(_, key)) = input.keys.first() {
+                match key {
+                    Key::Up | Key::Down => {
+                        self.pause_choice = cycle(self.pause_choice, if key == Key::Up { -1 } else { 1 }, 3);
+                        play("sfx/SELE_05", 0.35);
+                        return;
+                    }
+                    Key::Start | Key::Button(3) => {
+                        match self.pause_choice {
+                            1 => {
+                                self.bout = 0;
+                                self.go(Page::Select(0));
+                            }
+                            2 => self.go(Page::Title),
+                            _ => {
+                                game.paused = false;
+                                sdk::duck(false);
+                                sdk::release_keys();
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.clock = self.clock.wrapping_add(1);
+        }
         let was_paused = game.paused;
         let event = game.tick(input);
         if was_paused != game.paused {
+            self.pause_choice = 0;
             sdk::duck(game.paused);
             sdk::release_keys();
         }
@@ -218,37 +282,56 @@ impl Bronx {
             }
         }
     }
+    fn demo(&mut self) {
+        self.picks = [Pick { id: 1, costume: 0 }, Pick { id: 3, costume: 1 }];
+        self.arena = 5;
+        self.start(Mode::Demo);
+    }
     fn menu(&mut self, key: Key) {
         let by = match key {
             Key::Left | Key::Up | Key::Button(0) => -1,
             _ => 1,
         };
-        let confirm = matches!(key, Key::Start | Key::Button(3));
-        let back = matches!(key, Key::Back | Key::Button(2));
+        let confirm = matches!(key, Key::Start | Key::Button(2 | 3));
+        let back = matches!(key, Key::Back);
         play(if confirm { "sfx/SELE_01" } else { "sfx/SELE_05" }, 0.35);
         match self.page {
             Page::Title => match key {
-                Key::Up | Key::Down | Key::Left | Key::Right => self.cursor = cycle(self.cursor, by, MENU.len()),
-                Key::Button(2 | 3) => {
-                    self.cursor = 1;
-                    self.picks = [Pick::default(), Pick { id: 4, costume: 0 }];
-                    self.arena = 0;
-                    self.start(if key == Key::Button(2) { Mode::Demo } else { Mode::Solo });
-                }
-                Key::Start | Key::Button(0) => {
-                    self.bout = 0;
-                    self.go(Page::Select(0));
+                Key::Button(2) => self.demo(),
+                Key::Button(3) => {
+                    self.picks = [Pick { id: 4, costume: 0 }, Pick { id: 5, costume: 0 }];
+                    self.arena = 5;
+                    self.start(Mode::Solo);
                 }
                 Key::Back => sdk::exit(""),
+                _ => {
+                    self.cursor = match key {
+                        Key::Up | Key::Left => MENU.len() - 1,
+                        Key::Right | Key::Down => 1,
+                        _ => 0,
+                    };
+                    self.go(Page::Mode);
+                }
+            },
+            Page::Mode => match key {
+                Key::Up | Key::Down | Key::Left | Key::Right => self.cursor = cycle(self.cursor, by, MENU.len()),
+                Key::Back => self.go(Page::Title),
+                _ if confirm => {
+                    self.bout = 0;
+                    self.picks = [Pick { id: 4, costume: 0 }, Pick { id: 1, costume: 0 }];
+                    self.go(Page::Select(0));
+                }
                 _ => {}
             },
             Page::Select(side) => {
                 let p = &mut self.picks[side];
+                let position = GRID.iter().position(|id| *id == p.id).unwrap_or(7);
                 match key {
-                    Key::Up | Key::Down => p.id = cycle(p.id, by, COUNT),
-                    Key::Left | Key::Right => p.id = cycle(p.id, 3 * by, COUNT),
+                    Key::Up | Key::Down => p.id = GRID[cycle(position, 2 * by, 8)],
+                    Key::Left | Key::Right => p.id = GRID[position ^ 1],
+                    Key::Button(4) => p.id = if p.id == 8 { 4 } else { 8 },
                     Key::Button(0 | 1) => p.costume = cycle(p.costume, by, 3),
-                    _ if back => self.go(if side == 1 { Page::Select(0) } else { Page::Title }),
+                    _ if back => self.go(if side == 1 { Page::Select(0) } else { Page::Mode }),
                     _ if confirm => {
                         if self.cursor == 4 {
                             self.clip = 0;
@@ -310,20 +393,29 @@ impl Bronx {
             if self.page != Page::Gallery || !self.paused {
                 self.clock = self.clock.wrapping_add(1);
             }
-            if let Some(&(_, key)) = input.keys.first() {
+            let tag = input.pads[0] & button::TAG != 0;
+            if tag && !self.tag_held && matches!(self.page, Page::Select(_)) {
+                self.menu(Key::Button(4));
+            } else if let Some(&(_, key)) = input.keys.first() {
                 self.menu(key);
+            } else if self.page == Page::Title && self.clock >= 600 {
+                self.demo();
+            } else if matches!(self.page, Page::Select(_)) && self.clock >= 960 {
+                self.menu(Key::Start);
             }
+            self.tag_held = tag;
         }
         self.music();
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
-        let aspect = size[0].max(1.) / size[1].max(1.);
+        let aspect = screens::aspect(size);
         let mut camera = None;
         match self.page {
             Page::Battle => {
                 let f = self.game.as_ref().context("Missing match")?;
                 camera = Some(self.view.battle(&self.data, self.picks, self.arena, f, aspect)?);
             }
+            Page::Title | Page::Mode | Page::Select(_) => sdk::scene::show(None),
             Page::Ending(n) => {
                 sdk::scene::show(None);
                 let path = self.data.painting(self.picks[0].id, n).context("Missing ending picture")?;
@@ -337,10 +429,7 @@ impl Bronx {
                 let (actor, arena, clip, cam) = match page {
                     Page::Gallery => (Some(self.picks[0]), self.arena, Some(self.clip), [self.yaw, self.zoom, 0.]),
                     Page::Arena => (None, self.arena, None, [t * 0.28, 4., 0.]),
-                    Page::Select(i) => {
-                        (Some(self.picks[i]), self.arena, None, [-0.97 + t.sin() * 0.34, 4.12, 0.56 * aspect])
-                    }
-                    _ => (Some(Pick::default()), 0, None, [-1.96 + t.sin() * 0.24, 3.65, 0.51 * aspect]),
+                    _ => return Ok(()),
                 };
                 self.view.preview(&self.data, arena, actor, clip, cam, self.clock)?;
             }

@@ -10,8 +10,23 @@ fn key(k: Key) -> Input {
 fn pads(a: u16, b: u16) -> Input {
     Input { pads: [a, b, 0, 0], ..Default::default() }
 }
+// The unit tests can run without the disc. Use linear steps and stationary
+// attack roots to isolate guard, damage, hit stop and round transitions.
+fn mock_fight(mode: Mode, ids: [usize; 2]) -> Fight {
+    let travel = std::array::from_fn(|_| {
+        std::array::from_fn(|i| {
+            let step = match i {
+                4 => -640000,
+                5 => 740000,
+                _ => 0,
+            };
+            (0..42).map(|frame| [frame * step, 0]).collect()
+        })
+    });
+    Fight::new(mode, ids, travel)
+}
 fn close(mode: Mode) -> Fight {
-    let mut game = Fight::new(mode, [0, 0]);
+    let mut game = mock_fight(mode, [0, 0]);
     game.phase = Phase::Play;
     game.players[0].pos.x = -0.6;
     game.players[1].pos.x = 0.6;
@@ -61,7 +76,7 @@ fn practice_recovers_and_pause_stops_time() {
 fn knockout_and_time_are_first_to_two() {
     let mut f = close(Mode::Versus);
     f.players[1].hp = 1;
-    for _ in 0..15 {
+    for _ in 0..16 {
         f.tick(&pads(1, 0));
     }
     assert_eq!(f.wins, [1, 0]);
@@ -83,11 +98,11 @@ fn knockout_and_time_are_first_to_two() {
 
 #[test]
 fn demo_finishes_and_accepts_takeover() {
-    let mut f = Fight::new(Mode::Demo, [0, 4]);
+    let mut f = mock_fight(Mode::Demo, [0, 4]);
     f.tick(&key(Key::Start));
     assert_eq!(f.mode, Mode::Solo);
     for id in 0..COUNT {
-        let mut f = Fight::new(Mode::Demo, [id, (id + 1) % COUNT]);
+        let mut f = mock_fight(Mode::Demo, [id, (id + 1) % COUNT]);
         for _ in 0..18000 {
             if f.tick(&Input::default()) == Event::Leave {
                 break;
@@ -143,7 +158,7 @@ fn all_models_moves_stages_and_endings() -> Result<()> {
                 let m = style.attack(a);
                 let (name, length) = &clips[m.clip as usize];
                 assert_eq!(name, &format!("BAS_{:03}", m.clip));
-                assert!(*length > u32::from(m.peak));
+                assert!(*length > u32::from(m.startup));
             }
             if costume == 0 {
                 let count = clips.len();
@@ -196,13 +211,83 @@ fn all_models_moves_stages_and_endings() -> Result<()> {
         assert_eq!(g.page, Page::Title);
     }
     assert_eq!(motions, 1618);
+    // Play each attack away from a stationary rival. With no impact or
+    // boundary corrections, the simulation must follow the disc at every tick.
+    for (id, paths) in g.data.travel.iter().enumerate() {
+        for (button, path) in [1, 2, 8, button::DOWN | 2].into_iter().zip(paths) {
+            let mut f = Fight::new(Mode::Versus, [id, 0], [paths.clone(), g.data.travel[0].clone()]);
+            f.phase = Phase::Play;
+            f.players[0].pos.x = -2.5;
+            f.players[1].pos.x = 2.5;
+            for (n, pt) in path.iter().enumerate() {
+                f.tick(&pads(button, 0));
+                let p = f.players[0];
+                assert_eq!(p.frame as usize, n);
+                let x = -2.5 + (pt[0] - path[0][0]) as f32 * 0.004 / 65536.;
+                let z = (pt[1] - path[0][1]) as f32 * 0.004 / 65536.;
+                assert!((p.pos.x - x).abs() < 0.0001 && (p.pos.y - z).abs() < 0.0001);
+            }
+            f.tick(&Input::default());
+            assert_eq!(f.players[0].action, Action::Idle);
+        }
+    }
+    g.go(Page::Title);
+    g.tick(&key(Key::Button(3)));
+    g.tick(&key(Key::Start));
+    g.tick(&key(Key::Down));
+    g.tick(&key(Key::Start));
+    assert_eq!(g.page, Page::Select(0));
+    g.tick(&pads(button::TAG, 0));
+    g.tick(&pads(button::TAG, 0));
+    assert_eq!(g.picks[0].id, 8);
+    g.clock = 959;
+    g.tick(&Input::default());
+    assert_eq!(g.page, Page::Select(1));
+    for id in 0..COUNT {
+        for (variant, direction) in [0, button::RIGHT, button::DOWN].into_iter().enumerate() {
+            for attacker in 0..2 {
+                let victim = 1 - attacker;
+                g.picks[attacker] = Pick { id, costume: variant };
+                g.picks[victim] = Pick { id: (id + 1) % COUNT, costume: 0 };
+                g.start(Mode::Versus);
+                let f = g.game.as_mut().unwrap();
+                f.phase = Phase::Play;
+                f.players[0].pos.x = -0.6;
+                f.players[1].pos.x = 0.6;
+                let mut press = Input::default();
+                press.pads[attacker] = 5 | direction;
+                f.tick(&press);
+                assert!(f.grapple.is_some());
+                let pair = &g.data.throws[id][variant];
+                assert_eq!(f.throw_pose(attacker).unwrap().0, pair.clips[0]);
+                assert_eq!(f.throw_pose(victim).unwrap().0, pair.clips[1]);
+                g.draw(size)?;
+                let mut hits = 0;
+                for tick in 0..365 {
+                    let f = g.game.as_mut().unwrap();
+                    hits += usize::from(f.tick(&Input::default()) == Event::Hit);
+                    if f.grapple.is_none() {
+                        break;
+                    }
+                    if tick == 40 {
+                        g.draw(size)?;
+                    }
+                }
+                let f = g.game.as_ref().unwrap();
+                assert!(f.grapple.is_none());
+                assert_eq!(hits, 1);
+                assert_eq!(f.players[attacker].hp, 100);
+                assert_eq!(f.players[victim].hp, 70);
+            }
+        }
+    }
     Ok(())
 }
 
 #[test]
 fn a_tap_in_hit_stop_can_chain_into_a_kick() {
     let mut game = close(Mode::Versus);
-    for _ in 0..15 {
+    for _ in 0..16 {
         game.tick(&pads(1, 0));
     }
     assert_eq!(game.players[1].hp, 91);

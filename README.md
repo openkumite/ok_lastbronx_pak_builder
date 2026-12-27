@@ -1,7 +1,12 @@
 # Last Bronx for OpenKumite (alpha)
 
 Build a standalone [OpenKumite](https://github.com/openkumite/openkumite) game pak from your own **Sega Saturn USA
-disc, MK-81078**. The source and installable builder contain no game data. Keep the resulting pak for your own use.
+disc, MK-81078**. The game is a Rust reimplementation compiled to WebAssembly for OpenKumite. It runs without
+a BIOS or Saturn emulator. The builder reads graphics and tables from the disc and omits the original
+executables from the pak. Keep the resulting pak for your own use.
+
+Version 0.3.0 uses pak data version 3. Rebuild earlier paks from the disc to include the screen atlas,
+arena barriers, attack paths and paired throws.
 
 ## Build and play
 
@@ -18,7 +23,7 @@ cargo run --locked --release -- lastbronx out/lastbronx.pak --lastbronx "/path/t
 openkumite out/lastbronx.pak
 ```
 
-The CLI also accepts the directory containing the CUE and BIN files. The full pak is about 415 MB. Work files
+The CLI also accepts the directory containing the CUE and BIN files. The full pak is about 416 MB. Work files
 are created next to the destination. Failure or cancellation leaves any previous finished pak intact.
 
 - Add `--without lastbronx/music` to omit CD audio and save about 203 MB. This also permits an image containing
@@ -28,9 +33,10 @@ are created next to the destination. Failure or cancellation leaves any previous
 
 ## Controls
 
-Press **K** on the title screen for a quick CPU match. Press **J** to watch a demo and **Enter** to take over.
-Use the arrow keys and **Enter** to select a mode, fighters and arena. **U / I** change costume.
-The numbers on screen are OpenKumite face buttons in the order U, I, J, K on the default solo keyboard.
+Press **Enter** at the title, choose a mode with the arrows and confirm with **Enter**. Choose a portrait with
+the arrows. **U / I** change costume. Use the TAG button to switch to Red Eye. The timer confirms the current
+selection after 16 seconds. Press **K** at the title for a quick CPU fight, or **J** for a demo. Press **Enter**
+during the demo to take over.
 
 | Action | Solo keyboard | Pad |
 | --- | --- | --- |
@@ -42,31 +48,39 @@ The numbers on screen are OpenKumite face buttons in the order U, I, J, K on the
 | Power strike | K | 4 |
 | Sweep | Down + I | Down + 2 |
 | Low guard | Down + J | Down + 3 |
-| Pause or resume | Enter | Start |
+| Throw at close range | U + J | 1 + 3 |
+| Pause or confirm pause menu choice | Enter | Start |
 | Restart while paused | J | 3 |
-| Return to title | Esc | Back |
+| Return to title during a fight | Esc | Back |
+
+For the other two throws, hold Left or Right, or hold Down, while pressing strike and guard together.
+The pause menu lets you resume, return to character select or leave for the title.
 
 **Arcade** takes you through the other eight fighters. Win two rounds per match and press Enter to advance or retry.
 Clear the ladder for your fighter's ending illustrations. In **VS CPU** and **VS Player** choose both fighters
-and the arena. A knockout or the most health after 60 seconds wins the round. A draw scores no point.
+and the arena. A knockout or the most health after 30 seconds wins the round. A draw scores no point.
 
 For two players on one keyboard, player one uses WASD and F, G, V, B. Player two uses the arrows and the
 semicolon, quote, period and slash keys. Both can use gamepads.
 
-**Practice** has no timer. The stationary opponent recovers after two seconds without a hit.
-Try a quick strike followed by a kick during contact. Circle to evade a power strike, or sweep under a standing guard.
+**Free practice** has no timer. The stationary opponent recovers after two seconds without a hit.
 
-**Motion Gallery** lets you inspect each costume and its animation banks. Use Left / Right to orbit, Up / Down to
-zoom, U / I to cycle clips, J to pause and K to change arena. Enter returns to fighter selection.
+**Motion Gallery** lets you inspect each costume and animation. Use Left / Right to orbit, Up / Down to zoom,
+U / I to cycle clips, J to pause and K to change arena. Enter returns to fighter selection.
 
-## What the alpha uses
+## Fidelity and limitations
 
-The [converter](https://github.com/openkumite/ok_lastbronx_converter) supplies nine fighters in three costumes,
-1,618 motion clips, nine arenas, textures, artwork, effects and sound from the disc. The game loads the skinned
-models and stage layers in OpenKumite. Its new local rules match contact to selected frames of the disc animations.
-Move selection, timing, reach, hit detection, damage, CPU behaviour, stage boundaries, camera and audio assignments
-are estimates. Only a subset of the attacks and sounds are used in combat. Throws, the original sequences and
-menus, online play and save data are outside this build.
+The [converter](https://github.com/openkumite/ok_lastbronx_converter) supplies nine fighters with three
+costumes each, 1,618 motion clips across the roster, nine arenas, textures, artwork, effects and sound.
+The builder decodes the title, menus, portraits, HUD, battle messages and railings from the disc.
+The renderer composes these graphics from game state. A regression test compares the title with the
+start prompt visible at 704 × 480 against the reference RGBA hash.
+
+The 60 Hz simulation follows recorded movement tracks for forward and backward steps, four basic attacks
+per fighter and three paired throws per fighter. Move assignments, hit frames, reach, guard rules, damage,
+throw timing, CPU decisions, camera, stage boundaries, scrolling and audio cues still need verification.
+Combat uses a subset of the moves. Some menus and modes differ from the original. Movie playback,
+the original options, save data and network multiplayer are unimplemented.
 
 ## Development
 
@@ -81,7 +95,7 @@ menus, online play and save data are outside this build.
   `sh macos/bundle.sh` with a sibling OpenKumite checkout. The resulting local app contains your game data.
 
 Run `sh check.sh` for formatting, Clippy and tests. The following optional inputs exercise the disc conversion
-with and without media, verify checksums and paths, load every costume, animation, arena and ending, and render
+with and without media, verify checksums and paths, load every costume, animation, arena and ending, check attack paths and throws on both sides, and render
 the title, fight and pause screens with the engine.
 
 ```sh

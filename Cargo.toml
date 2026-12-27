@@ -3,7 +3,7 @@ members = ["game"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -41,12 +41,14 @@ path = "src/module.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json.workspace = true
 anyhow.workspace = true
 ok_lastbronx_converter = { git = "https://github.com/openkumite/ok_lastbronx_converter", branch = "main" }
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
 
 [dev-dependencies]
+sha2 = "0.11"
 kumite_pak = { git = "https://github.com/openkumite/openkumite", branch = "main" }
 tempfile = "3"
 

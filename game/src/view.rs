@@ -26,6 +26,7 @@ struct Model {
     mesh: Vec<u32>,
     textures: Vec<u32>,
     vertices: Vec<Vertex>,
+    ground: Vec<f32>,
 }
 
 impl Drop for Model {
@@ -44,11 +45,12 @@ impl Model {
         let actor = slot != 0;
         ensure!(!data.prims.is_empty() && data.prims.len() < 16 && data.images.len() < 16, "Invalid model {file}");
         let base = slot * 16;
-        let mut model = Self { file: file.to_string(), data, mesh: vec![], textures: vec![], vertices: vec![] };
+        let mut model =
+            Self { file: file.to_string(), data, mesh: vec![], textures: vec![], vertices: vec![], ground: vec![] };
         let m = &mut model.data;
         for (i, im) in m.images.drain(..).enumerate() {
             let id = base + i as u32;
-            let filter = if actor { Filter::Sharp } else { Filter::Smooth };
+            let filter = Filter::Sharp;
             ensure!(scene::material(id, [im.width, im.height], filter, &im.rgba), "Texture rejected in {file}");
             model.textures.push(id);
         }
@@ -56,7 +58,7 @@ impl Model {
             .vertices
             .iter()
             .map(|v| Vertex {
-                pos: v.pos,
+                pos: if actor { v.pos } else { [v.pos[2], v.pos[1], -v.pos[0]] },
                 uv: v.uv,
                 color: [1.; 4],
                 material: [0., 0., 0., f32::from(u8::from(actor))],
@@ -81,10 +83,15 @@ impl Model {
                 let material = p.texture.and_then(|t| model.textures.get(t)).context("Missing arena layer")?;
                 let from = p.first_index as usize;
                 let indices = m.indices.get(from..from + p.count as usize).context("Invalid arena mesh")?;
-                ensure!(
-                    scene::mesh(id, *material, Surface::Scenery, false, &vertices, indices),
-                    "Arena rejected in {file}"
-                );
+                let tiled = crate::scenery::plane(&vertices, indices);
+                let (points, order) =
+                    tiled.as_ref().map_or((vertices.as_slice(), indices), |(v, i)| (v.as_slice(), i.as_slice()));
+                ensure!(scene::mesh(id, *material, Surface::Scenery, false, points, order), "Arena rejected in {file}");
+                if i > 0 {
+                    let bottom =
+                        indices.iter().filter_map(|&k| vertices.get(k as usize)).map(|v| v.uv[1]).fold(0., f32::max);
+                    model.ground.push(bottom);
+                }
                 model.mesh.push(id);
             }
             model.data = ModelData::empty();
@@ -142,6 +149,7 @@ fn world(p: Vec2, y: f32) -> Vec3 {
 #[derive(Default)]
 pub struct View {
     slots: [Option<Model>; 3],
+    scenery: Option<(usize, crate::scenery::Scenery)>,
 }
 
 impl View {
@@ -153,26 +161,29 @@ impl View {
         }
         entry.as_mut().context("Model unavailable")
     }
-    fn show(&self, eye: Vec3, aim: Vec3, actors: &[Vec2], tick: u32) -> Scene {
+    fn show(&self, eye: Vec3, aim: Vec3, actors: &[Vec2], tick: u32, aspect: f32) -> Result<Scene> {
         let mut s = Scene::new(eye.into(), aim.into(), 0.63);
         s.background = Some([20, 24, 39]);
         s.tick = tick;
-        s.ambient = [0.93, 0.91, 0.89];
+        s.ambient = [0.78, 0.78, 0.77];
         let dir = [0.36, 0.84, 0.4];
         s.lights[0] = Light { toward: dir, color: [0.35, 0.33, 0.3] };
         if let Some(&first) = actors.first() {
             s.shadow = Some(Shadow {
                 toward: dir,
                 floor: 0.,
-                alpha: 0.68,
+                alpha: 0.52,
                 around: [first, *actors.last().unwrap_or(&first)].map(|p| world(p, 0.).to_array()),
             });
         }
         for model in self.slots.iter().take(1 + actors.len()).flatten() {
             s.meshes.extend_from_slice(&model.mesh);
         }
+        if let Some((_, ref stage)) = self.scenery {
+            stage.draw(&mut s, aspect)?;
+        }
         scene::show(Some(s.clone()));
-        s
+        Ok(s)
     }
 
     pub fn battle(
@@ -183,20 +194,34 @@ impl View {
         f: &Fight,
         aspect: f32,
     ) -> Result<Scene> {
-        self.model(0, &catalog.arenas[arena].file)?;
-        let axis = f.axis();
+        if self.scenery.as_ref().is_none_or(|(i, _)| *i != arena) {
+            self.scenery = None;
+            let stage = &catalog.arenas[arena];
+            let model = self.model(0, &stage.file)?;
+            let ground = if !matches!(arena, 2 | 4 | 8) && model.ground.len() == 3 { &model.ground[..] } else { &[] };
+            self.scenery = Some((arena, crate::scenery::Scenery::load(stage, ground)?));
+        }
+        let axis = f.grapple.as_ref().map_or_else(|| f.axis(), |g| g.camera_axis());
         let at = f.players.map(|p| p.pos);
+        let mut height = 0.0f32;
         for (i, p) in f.players.iter().enumerate() {
             let model = self.model(i + 1, &catalog.model(picks[i]).file)?;
+            if let Some((clip, direction, tick)) = f.throw_pose(i) {
+                model.pose(p.pos, direction, false, clip, |_| tick as f32)?;
+                height = model.vertices.iter().map(|v| v.pos[1]).fold(height, f32::max);
+                continue;
+            }
             let name = format!("BAS_{:03}", p.style().clip(p.action));
             let face = p.facing(if i == 0 { axis } else { -axis });
             model.pose(p.pos, face, i == 1, &name, |last| p.style().frame(p.action, p.frame, last))?;
         }
         let mid = (at[0] + at[1]) * 0.5;
         let distance = at[0].distance(at[1]);
-        let d = ((distance + 2.3) / (aspect * 0.62)).max(3.82 + 0.36 * distance);
-        let aim = world(mid, 1.04);
-        Ok(self.show(world(mid + axis.perp() * d, 1.48 + d * 0.065), aim, &at, f.ticks))
+        let d = ((distance + 1.56) / (aspect * 0.61)).max(4.25 + 0.30 * distance);
+        // Leave room above both fighters during the inverted part of a throw.
+        let d = d.max(height * 2.15);
+        let aim = world(mid, 1.11f32.max(height * 0.54));
+        self.show(world(mid + axis.perp() * d, 0.42 + (d - 4.6) * 0.08), aim, &at, f.ticks, aspect)
     }
 
     pub fn preview(
@@ -208,6 +233,7 @@ impl View {
         camera: [f32; 3],
         tick: u32,
     ) -> Result<()> {
+        self.scenery = None;
         let [yaw, d, offset] = camera;
         self.model(0, &catalog.arenas[arena].file)?;
         let forward = Vec2::from_angle(yaw + PI / 2.);
@@ -220,7 +246,7 @@ impl View {
             actors.push(Vec2::ZERO);
         }
         let aim = forward.perp() * offset;
-        self.show(world(aim + forward * d, 1.22 + 0.07 * d), world(aim, 0.97), &actors, tick);
+        self.show(world(aim + forward * d, 1.22 + 0.07 * d), world(aim, 0.97), &actors, tick, 1.)?;
         Ok(())
     }
 }
