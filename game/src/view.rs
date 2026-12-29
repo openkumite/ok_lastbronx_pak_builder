@@ -1,6 +1,10 @@
-//! Keep one arena and up to two skinned models resident. The converter emits
+//! Keep one arena and up to four skinned models resident. The converter emits
 //! unindexed triangles and exactly one joint per vertex, including weapon parts.
-use crate::{Catalog, Pick, fight::Fight, moves::STYLES};
+use crate::{
+    Catalog, Pick,
+    fight::{Ball, Body, Fight},
+    moves::{UNIT, act},
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use glam::{Mat4, Vec2, Vec3};
 use kumite_assets::console::formats::gltf_model::{self as glb, ModelData, Track};
@@ -8,7 +12,7 @@ use kumite_sdk::{
     self as sdk,
     scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex},
 };
-use std::f32::consts::PI;
+use std::{f32::consts::PI, rc::Rc};
 
 fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(file).with_context(|| format!("Missing {file}"))
@@ -22,7 +26,7 @@ pub fn image(id: u32, path: &str) -> Result<()> {
 
 struct Model {
     file: String,
-    data: ModelData,
+    data: Rc<ModelData>,
     mesh: Vec<u32>,
     textures: Vec<u32>,
     vertices: Vec<Vertex>,
@@ -41,13 +45,19 @@ impl Drop for Model {
 }
 impl Model {
     fn load(file: &str, slot: u32) -> Result<Self> {
-        let data = ModelData::from_glb(&read(file)?).map_err(|e| anyhow!("{file}: {e}"))?;
+        let mut data = ModelData::from_glb(&read(file)?).map_err(|e| anyhow!("{file}: {e}"))?;
         let actor = slot != 0;
         ensure!(!data.prims.is_empty() && data.prims.len() < 16 && data.images.len() < 16, "Invalid model {file}");
         let base = slot * 16;
-        let mut model =
-            Self { file: file.to_string(), data, mesh: vec![], textures: vec![], vertices: vec![], ground: vec![] };
-        let m = &mut model.data;
+        let mut model = Self {
+            file: file.to_string(),
+            data: Rc::new(ModelData::empty()),
+            mesh: vec![],
+            textures: vec![],
+            vertices: vec![],
+            ground: vec![],
+        };
+        let m = &mut data;
         for (i, im) in m.images.drain(..).enumerate() {
             let id = base + i as u32;
             let filter = Filter::Sharp;
@@ -94,46 +104,29 @@ impl Model {
                 }
                 model.mesh.push(id);
             }
-            model.data = ModelData::empty();
+            data = ModelData::empty();
         }
+        model.data = Rc::new(data);
         Ok(model)
     }
 
-    fn pose(&mut self, pos: Vec2, facing: Vec2, mirror: bool, name: &str, time: impl FnOnce(f32) -> f32) -> Result<()> {
+    fn pose(
+        &mut self,
+        pos: Vec2,
+        facing: Vec2,
+        name: &str,
+        height: Option<f32>,
+        time: impl FnOnce(f32) -> f32,
+    ) -> Result<()> {
         let m = &self.data;
-        let clip = m.clips.get(name).with_context(|| format!("Missing {name} in {}", self.file))?;
-        let t = time(clip.duration * 60.) / 60.;
-        // Suppress horizontal root travel. Simulation already accounts for it.
-        // The second position track sometimes moves part of a weapon.
-        let root = clip
-            .channels
-            .iter()
-            .find_map(|c| {
-                if c.node != 1 {
-                    return None;
-                }
-                let Track::T(keys) = &c.track else { return None };
-                let (a, b, f) = glb::sample_index(&c.times, t);
-                Some(keys.get(a)?.lerp(*keys.get(b)?, f) * m.nodes.first()?.s)
-            })
-            .context("Missing motion root")?;
-        let mut bones = glb::pose(m, Some(clip), t, false);
-        // Mirror the second stance about the fight line to keep both torsos visible.
-        let side = if mirror { -1. } else { 1. };
-        let placement = Mat4::from_translation(world(pos, 0.))
-            * Mat4::from_rotation_y(-facing.y.atan2(facing.x))
-            * Mat4::from_scale(Vec3::new(1., 1., side))
-            * Mat4::from_translation(Vec3::new(-root.x, 0., -root.z));
-        for b in &mut bones {
-            *b = placement * *b;
-        }
+        let bones = bones(m, pos, facing, name, height, time).with_context(|| self.file.clone())?;
         for (v, out) in m.vertices.iter().zip(&mut self.vertices) {
             out.pos = bones[v.joints[0] as usize].transform_point3(v.pos.into()).into();
         }
         // Flat shading follows the posed triangles, including the stitched joints.
         for tri in self.vertices.as_chunks_mut::<3>().0 {
             let [a, b, c] = tri.map(|v| Vec3::from(v.pos));
-            let n = ((b - a).cross(c - a).normalize_or_zero() * side).extend(0.).to_array();
+            let n = (b - a).cross(c - a).normalize_or_zero().extend(0.).to_array();
             for v in tri {
                 v.normal = n;
             }
@@ -143,12 +136,47 @@ impl Model {
     }
 }
 
-fn world(p: Vec2, y: f32) -> Vec3 {
+/// `height` replaces the motion's own hip height during jumps and falls.
+fn bones(
+    m: &ModelData,
+    pos: Vec2,
+    facing: Vec2,
+    name: &str,
+    height: Option<f32>,
+    time: impl FnOnce(f32) -> f32,
+) -> Result<Vec<Mat4>> {
+    let clip = m.clips.get(name).with_context(|| format!("Missing motion {name}"))?;
+    let t = time(clip.duration * 60.) / 60.;
+    // Suppress horizontal root travel. Simulation already accounts for it.
+    // The second position track sometimes moves part of a weapon.
+    let root = clip
+        .channels
+        .iter()
+        .find_map(|c| {
+            if c.node != 1 {
+                return None;
+            }
+            let Track::T(keys) = &c.track else { return None };
+            let (a, b, f) = glb::sample_index(&c.times, t);
+            Some(keys.get(a)?.lerp(*keys.get(b)?, f) * m.nodes.first()?.s)
+        })
+        .context("Missing motion root")?;
+    let mut bones = glb::pose(m, Some(clip), t, false);
+    let placement = Mat4::from_translation(world(pos, 0.))
+        * Mat4::from_rotation_y(-facing.y.atan2(facing.x))
+        * Mat4::from_translation(Vec3::new(-root.x, height.map_or(0., |y| y - root.y), -root.z));
+    for b in &mut bones {
+        *b = placement * *b;
+    }
+    Ok(bones)
+}
+
+pub fn world(p: Vec2, y: f32) -> Vec3 {
     Vec3::new(p.x, y, p.y)
 }
 #[derive(Default)]
 pub struct View {
-    slots: [Option<Model>; 3],
+    slots: [Option<Model>; 5],
     scenery: Option<(usize, crate::scenery::Scenery)>,
 }
 
@@ -161,6 +189,25 @@ impl View {
         }
         entry.as_mut().context("Model unavailable")
     }
+    /// The collision spheres of a fighter, posed the way they are drawn.
+    pub fn body(&mut self, catalog: &Catalog, pick: Pick, player: usize) -> Result<Body> {
+        let model = self.model(player + 1, &catalog.model(pick).file)?.data.clone();
+        // Drawing matrices start from the bind pose, so move the spheres there once.
+        let place = |&[x, y, z, r, joint]: &[i32; 5]| {
+            let at = Vec3::new(x as f32, y as f32, z as f32) / 65536.;
+            let at = model.inverse_bind.get(joint as usize)?.inverse().transform_point3(at);
+            Some(Ball { at, r: r as f32 * (UNIT / 65536.), joint: joint as u8 })
+        };
+        let rest: Vec<_> = catalog.combat[pick.id].spheres.iter().filter_map(place).collect();
+        Ok(Rc::new(move |pos, facing, m, frame, height| {
+            let name = format!("BAS_{:03}", m.clip);
+            // Clips were checked at load, so a failure only means no contact.
+            let bones = bones(&model, pos, facing, &name, height, |last| frame.min(last)).unwrap_or_default();
+            let ball = |b: &Ball| Some(Ball { at: bones.get(usize::from(b.joint))?.transform_point3(b.at), ..*b });
+            rest.iter().filter_map(ball).collect()
+        }))
+    }
+
     fn show(&self, eye: Vec3, aim: Vec3, actors: &[Vec2], tick: u32, aspect: f32) -> Result<Scene> {
         let mut s = Scene::new(eye.into(), aim.into(), 0.63);
         s.background = Some([20, 24, 39]);
@@ -173,7 +220,8 @@ impl View {
                 toward: dir,
                 floor: 0.,
                 alpha: 0.52,
-                around: [first, *actors.last().unwrap_or(&first)].map(|p| world(p, 0.).to_array()),
+                around: [Vec2::min, Vec2::max]
+                    .map(|corner| world(actors.iter().copied().fold(first, corner), 0.).to_array()),
             });
         }
         for model in self.slots.iter().take(1 + actors.len()).flatten() {
@@ -186,14 +234,7 @@ impl View {
         Ok(s)
     }
 
-    pub fn battle(
-        &mut self,
-        catalog: &Catalog,
-        picks: [Pick; 2],
-        arena: usize,
-        f: &Fight,
-        aspect: f32,
-    ) -> Result<Scene> {
+    pub fn battle(&mut self, catalog: &Catalog, picks: &[Pick], arena: usize, f: &Fight, aspect: f32) -> Result<Scene> {
         if self.scenery.as_ref().is_none_or(|(i, _)| *i != arena) {
             self.scenery = None;
             let stage = &catalog.arenas[arena];
@@ -201,27 +242,40 @@ impl View {
             let ground = if !matches!(arena, 2 | 4 | 8) && model.ground.len() == 3 { &model.ground[..] } else { &[] };
             self.scenery = Some((arena, crate::scenery::Scenery::load(stage, ground)?));
         }
-        let axis = f.grapple.as_ref().map_or_else(|| f.axis(), |g| g.camera_axis());
-        let at = f.players.map(|p| p.pos);
+        let group = f.mode.group();
+        let axis = match f.grapples.first() {
+            _ if group => Vec2::X,
+            Some(g) => g.camera_axis(),
+            None => f.axis(),
+        };
+        let at: Vec<_> = f.players.iter().map(|p| p.pos).collect();
         let mut height = 0.0f32;
         for (i, p) in f.players.iter().enumerate() {
             let model = self.model(i + 1, &catalog.model(picks[i]).file)?;
             if let Some((clip, direction, tick)) = f.throw_pose(i) {
-                model.pose(p.pos, direction, false, clip, |_| tick as f32)?;
+                model.pose(p.pos, direction, clip, None, |_| tick as f32)?;
                 height = model.vertices.iter().map(|v| v.pos[1]).fold(height, f32::max);
                 continue;
             }
-            let name = format!("BAS_{:03}", p.style().clip(p.action));
-            let face = p.facing(if i == 0 { axis } else { -axis });
-            model.pose(p.pos, face, i == 1, &name, |last| p.style().frame(p.action, p.frame, last))?;
+            let (m, frame, _) = p.motion(&f.styles[i]);
+            let face = p.facing(f.toward(i));
+            model.pose(p.pos, face, &format!("BAS_{:03}", m.clip), p.height(&f.styles[i]), |last| frame.min(last))?;
+            if p.height(&f.styles[i]).is_some() {
+                height = model.vertices.iter().map(|v| v.pos[1]).fold(height, f32::max);
+            }
         }
-        let mid = (at[0] + at[1]) * 0.5;
-        let distance = at[0].distance(at[1]);
-        let d = ((distance + 1.56) / (aspect * 0.61)).max(4.25 + 0.30 * distance);
+        let [low, high] = [Vec2::min, Vec2::max].map(|corner| at.iter().copied().fold(at[0], corner));
+        let mid = (low + high) * 0.5;
+        // Four fighters also spread towards the camera, which must stay clear of the nearest.
+        let (distance, near) =
+            if group { (high.x - low.x, (high.y - low.y) * 0.5) } else { (at[0].distance(at[1]), 0.) };
+        let d = near + ((distance + 1.56) / (aspect * 0.61)).max(4.25 + 0.30 * distance);
         // Leave room above both fighters during the inverted part of a throw.
         let d = d.max(height * 2.15);
         let aim = world(mid, 1.11f32.max(height * 0.54));
-        self.show(world(mid + axis.perp() * d, 0.42 + (d - 4.6) * 0.08), aim, &at, f.ticks, aspect)
+        // From a little higher, so that those in front hide less.
+        let lift = if group { 0.9 } else { 0. };
+        self.show(world(mid + axis.perp() * d, 0.42 + lift + (d - 4.6) * 0.08), aim, &at, f.ticks, aspect)
     }
 
     pub fn preview(
@@ -241,8 +295,11 @@ impl View {
         if let Some(who) = actor {
             let file = catalog.model(who);
             let model = self.model(1, &file.file)?;
-            let name = clip.map_or_else(|| format!("BAS_{:03}", STYLES[who.id].idle), |i| file.clips[i].0.clone());
-            model.pose(Vec2::ZERO, Vec2::X, false, &name, |last| tick as f32 % last.max(1.))?;
+            let name = clip.map_or_else(
+                || format!("BAS_{:03}", catalog.combat[who.id].action(act::IDLE).clip),
+                |i| file.clips[i].0.clone(),
+            );
+            model.pose(Vec2::ZERO, Vec2::X, &name, None, |last| tick as f32 % last.max(1.))?;
             actors.push(Vec2::ZERO);
         }
         let aim = forward.perp() * offset;

@@ -1,8 +1,6 @@
 //! Both front ends use the full Saturn disc. The ISO directory, game files and CD audio
 //! span different tracks, so passing just the first data track loses most of the game.
-#[path = "../game/src/banks.rs"]
-mod banks;
-mod motion;
+mod combat;
 mod rail;
 mod screens;
 use anyhow::{Result, ensure};
@@ -17,7 +15,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Last Bronx",
     version: env!("CARGO_PKG_VERSION"),
-    data: 3,
+    data: 4,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
@@ -85,9 +83,7 @@ impl PakBuilder for LastBronx {
         (job.log)("[lastbronx] Decoding title, selection and battle graphics");
         let mut source = pack::open(&disc)?;
         let (atlas, rects) = screens::atlas(&mut source)?;
-        let (throws, travel) = motion::read(&mut source)?;
-        index["throws"] = throws;
-        index["travel"] = travel;
+        index["combat"] = combat::read(&mut source)?;
         for (i, barrier) in rail::read(&mut source)?.iter().enumerate() {
             let file = format!("arenas/ST{}_rail.png", i + 1);
             files.write(&file, barrier)?;

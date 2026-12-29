@@ -1,17 +1,22 @@
 //! Draw in the original display coordinates. Screens use their own decoded
 //! tile maps. Fighter selection and the HUD are composed from live game state.
 use crate::{
-    Bronx, GRID, Page,
-    fight::{Fight, Mode, Phase},
+    Bronx, GRID, Item, MENU, Page,
+    fight::{Fight, HEALTH, Mode, Phase},
 };
 use anyhow::{Context, Result, ensure};
-use kumite_sdk::{self as sdk, Draw};
+use kumite_sdk::{self as sdk, Align, Draw, Row};
 use std::collections::BTreeMap;
 
 const ATLAS: u32 = 41;
 const WHITE: [u8; 4] = [255; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 255];
+const GRAY: [u8; 4] = [176, 176, 184, 255];
+const YELLOW: [u8; 4] = [248, 232, 24, 255];
 const NAMES: [usize; 9] = [29, 23, 26, 24, 30, 28, 25, 31, 27];
+
+pub const SEATS: [&str; 4] = ["1P", "2P", "3P", "4P"];
+pub const COLORS: [[u8; 4]; 4] = [[248, 232, 24, 255], [40, 200, 248, 255], [248, 96, 168, 255], [112, 232, 96, 255]];
 
 pub struct Sprites {
     size: [f32; 2],
@@ -88,28 +93,97 @@ impl Screen<'_> {
             self.sprite("title", 0., 16., 1., [128, 128, 128, 255]);
             self.tile("menu/10", 336., 312.);
             self.tile("menu/9", 336., 400.);
-            match g.cursor {
-                0 => self.tile("menu/0", 248., 352.),
-                1 => self.label("VS CPU", 304., 352., 2.),
-                2 => self.tile("menu/7", 288., 352.),
-                3 => self.tile("menu/12", 208., 352.),
-                _ => self.label("MOTION GALLERY", 240., 352., 2.),
+            let text = match MENU[g.cursor] {
+                Item::Teams | Item::Free if g.page == Page::Humans => {
+                    &*format!("{} PLAYER{}", g.humans, if g.humans > 1 { "S" } else { "" })
+                }
+                Item::Arcade => return self.tile("menu/0", 248., 352.),
+                Item::Versus => return self.tile("menu/7", 288., 352.),
+                Item::Practice => return self.tile("menu/12", 208., 352.),
+                Item::Solo => "VS CPU",
+                Item::Teams => "2 VS 2",
+                Item::Free => "FREE FOR ALL",
+                Item::Online => "ONLINE",
+                Item::Gallery => "MOTION GALLERY",
+                Item::Exit => "EXIT GAME",
+            };
+            self.caption(text, 352., 2.);
+            if g.page == Page::Humans {
+                self.caption("THE COMPUTER PLAYS THE OTHERS", 452., 1.);
             }
         }
+    }
+    /// A row of the engine's own text, for what the game's font lacks.
+    fn text(&mut self, text: &str, x: f32, y: f32, align: Align, color: [u8; 4]) {
+        let [x, y, _, size] = self.at(x, y, 0., 18.);
+        self.out.push(Draw::Text { text: text.into(), at: [x, y], size, align, row: Row::Middle, mono: false, color });
+    }
+    fn online(&mut self, g: &Bronx) {
+        let o = &g.online;
+        self.sprite("title", 0., 16., 1., [64, 64, 64, 255]);
+        self.caption("ONLINE", 48., 3.);
+        if o.open {
+            self.text(
+                &format!("Waiting for players: {} of {}", o.connected, o.players()),
+                352.,
+                220.,
+                Align::Center,
+                WHITE,
+            );
+            self.text("Back leaves the room", 352., 260., Align::Center, GRAY);
+            return;
+        }
+        let code: String = o
+            .code
+            .iter()
+            .enumerate()
+            .map(|(i, n)| if i == o.digit { format!("[{n}]") } else { format!(" {n} ") })
+            .collect();
+        let mode = ["1 vs 1", "2 vs 2", "Free for all"][o.mode];
+        let rows = [
+            ("Mode", if o.host { mode.into() } else { format!("{mode} (the host decides)") }),
+            ("Players online", o.players().to_string()),
+            ("Room", if o.host { "Create" } else { "Join" }.into()),
+            ("Room code", code),
+            ("Server", if o.editing { format!("{}_", o.server) } else { o.server.clone() }),
+            ("", if o.host { "CREATE ROOM" } else { "JOIN ROOM" }.into()),
+        ];
+        for (i, (name, value)) in rows.iter().enumerate() {
+            let y = 130. + 40. * i as f32;
+            if i == o.row {
+                self.rect(48., y - 16., 608., 32., [160, 24, 24, 200]);
+            }
+            self.text(name, 64., y, Align::Left, GRAY);
+            self.text(value, 240., y, Align::Left, WHITE);
+        }
+        let help = match o.row {
+            3 => "Left and right choose a digit, punch and kick change it",
+            4 if o.editing => "Type the address, then press Start",
+            4 => "Start edits the matchbox server that all players use",
+            5 => "Everyone needs the same server, code and number of players",
+            _ => "Left and right change it",
+        };
+        self.text(if o.note.is_empty() { help } else { &o.note }, 352., 400., Align::Center, YELLOW);
     }
     fn select(&mut self, g: &Bronx, side: usize) {
         // Transparent portrait cells reveal the white backing plate.
         self.rect(272., 48., 160., 384., WHITE);
         self.tile("select/0", 0., 16.);
-        for i in 0..=side {
+        // Two panels, so the third and fourth players take over those of the first two.
+        for i in side / 2 * 2..=side {
             let pick = g.picks[i];
+            let left_panel = i % 2 == 0;
             let pos = GRID.iter().position(|&id| id == pick.id).unwrap_or(7);
             let px = 272. + (pos % 2) as f32 * 80.;
             let py = 48. + (pos / 2) as f32 * 96.;
-            let x = if i == 0 { 64. } else { 464. };
-            self.tile(&format!("select/{}", 23 + i), x, 40.);
-            self.rect(x, 104., 176., 184., if i == 0 { [48, 0, 0, 255] } else { [0, 0, 40, 255] });
-            self.tile(&format!("select/{}", 26 + i), x, 104.);
+            let x = if left_panel { 64. } else { 464. };
+            if i < 2 {
+                self.tile(&format!("select/{}", 23 + i), x, 40.);
+            } else {
+                self.label(SEATS[i], x, 48., 3.);
+            }
+            self.rect(x, 104., 176., 184., if left_panel { [48, 0, 0, 255] } else { [0, 0, 40, 255] });
+            self.tile(&format!("select/{}", 26 + i % 2), x, 104.);
             let name = format!("name/{}", NAMES[pick.id] - 23);
             let width = self.sprites.frames.get(&name).map_or(0., |r| r[2] as f32);
             self.tile(&name, x + 88. - width * 0.5, 280.);
@@ -126,12 +200,12 @@ impl Screen<'_> {
             for (j, n) in [seconds / 10, seconds % 10].into_iter().enumerate() {
                 self.tile(&format!("select/{}", 11 + n as usize), x + 120. + 24. * j as f32, 48.);
             }
-            let color = if i == 0 { [248, 232, 24, 255] } else { [40, 200, 248, 255] };
+            let color = COLORS[i];
             let left = pos % 2 == 0;
             let edge = if left { px } else { px + 80. };
             let marker = if left { edge - 32. } else { edge };
             let y = py + 8.;
-            self.label(if i == 0 { "1P" } else { "2P" }, marker, y, 1.75);
+            self.label(SEATS[i], marker, y, 1.75);
             let dir = if left { 1. } else { -1. };
             for (offset, fill) in [(2., BLACK), (0., color)] {
                 let corners = [[2., 0.], [14., 12.], [2., 24.]].map(|[dx, dy]| {
@@ -152,7 +226,14 @@ impl Screen<'_> {
         self.caption(&g.data.arenas[g.arena].name, 376., 2.);
         self.tile("menu/10", 336., 344.);
         self.tile("menu/9", 336., 412.);
-        self.caption(&format!("{}  VS  {}", crate::NAMES[g.picks[0].id], crate::NAMES[g.picks[1].id]), 440., 1.);
+        let names = g.picks.map(|p| crate::NAMES[p.id]);
+        let [a, b, c, d] = names;
+        let text = match MENU[g.cursor] {
+            Item::Teams => format!("{a}  {b}  VS  {c}  {d}"),
+            Item::Free => names.join("  VS  "),
+            _ => format!("{a}  VS  {b}"),
+        };
+        self.caption(&text, 440., 1.);
     }
     fn gallery(&mut self, g: &Bronx) {
         let p = g.picks[0];
@@ -173,9 +254,42 @@ impl Screen<'_> {
         self.rect(0., 424., 704., 40., [0, 0, 0, 192]);
         self.caption("1 2  MOTION      3  PAUSE      4  STAGE      START  BACK", 436., 1.);
     }
-    fn battle(&mut self, g: &Bronx, f: &Fight) {
-        self.tile("hud/43", 0., 16.);
+    /// Health of four fighters, two on each side of the clock.
+    fn group(&mut self, f: &Fight) {
         for (i, p) in f.players.iter().enumerate() {
+            // Teams sit together. Otherwise the bars follow where the fighters start.
+            let (left, low) = if f.mode == Mode::Teams { (i < 2, i % 2 == 1) } else { (i % 2 == 0, i > 1) };
+            let (x, y) = (if left { 48. } else { 432. }, if low { 80. } else { 40. });
+            self.rect(x - 2., y - 2., 228., 14., COLORS[i]);
+            self.rect(x, y, 224., 10., [32, 32, 32, 255]);
+            for (health, color) in [(p.trail, [232, 0, 0, 255]), (p.hp, [0, 232, 0, 255])] {
+                let width = 224. * f32::from(health) / f32::from(HEALTH);
+                self.rect(if left { x + 224. - width } else { x }, y, width, 10., color);
+            }
+            let seat = if i < f.humans { SEATS[i] } else { "CPU" };
+            let name = format!("{seat} {}", crate::NAMES[p.fighter]);
+            self.label(&name, if left { x } else { x + 224. - name.len() as f32 * 8. }, y + 16., 1.);
+            // A team's rounds are shown once.
+            if f.mode == Mode::Free || !low {
+                for k in 0..2 {
+                    let won = if f.wins[f.side(i)] > k { "hud/46" } else { "hud/45" };
+                    let k = 24. * f32::from(k);
+                    self.tile(won, if left { 248. - k } else { 432. + k }, y + 14.);
+                }
+            }
+            if p.combo >= 2 {
+                let hits = format!("{} HITS", p.combo);
+                self.label(&hits, if left { x + 104. } else { x + 72. }, y + 16., 1.);
+            }
+        }
+    }
+    fn battle(&mut self, g: &Bronx, f: &Fight) {
+        if f.mode.group() {
+            self.group(f);
+        } else {
+            self.tile("hud/43", 0., 16.);
+        }
+        for (i, p) in f.players.iter().enumerate().filter(|_| !f.mode.group()) {
             let left = i == 0;
             let name = format!("hud/{}", NAMES[p.fighter]);
             let width = self.sprites.frames.get(&name).map_or(0., |r| r[2] as f32);
@@ -189,13 +303,16 @@ impl Screen<'_> {
                 );
             }
             let base = if left { 56. } else { 424. };
-            let hp = (224. * p.hp as f32 / 100.).round();
+            let bar = |health: u8| (224. * health as f32 / HEALTH as f32).round();
+            let (hp, trail) = (bar(p.hp), bar(p.trail));
             for (y, c) in
                 [184, 200, 200, 216, 216, 232, 232, 248, 248, 248, 248, 248, 248, 232, 232, 216].into_iter().enumerate()
             {
-                let x = if left { base + 224. - hp } else { base };
-                if hp > 0. {
-                    self.rect(x, 48. + y as f32, hp, 1., [0, c, 0, 255]);
+                // Health lost to the latest string shows red first.
+                for (width, color) in [(trail, [c, 0, 0, 255]), (hp, [0, c, 0, 255])] {
+                    if width > 0. {
+                        self.rect(if left { base + 224. - width } else { base }, 48. + y as f32, width, 1., color);
+                    }
                 }
             }
             if p.combo >= 2 {
@@ -231,7 +348,7 @@ impl Screen<'_> {
             }
         }
         if f.mode == Mode::Practice {
-            self.label(&format!("DAMAGE {}", 100 - f.players[1].hp), 528., 424., 1.);
+            self.label(&format!("DAMAGE {}", HEALTH - f.players[1].hp), 528., 424., 1.);
         }
         match f.phase {
             Phase::Ready(n) if n > 18 => {
@@ -243,7 +360,7 @@ impl Screen<'_> {
                 let name = if n < 45 {
                     if f.time == 0 { "timeout" } else { "ko" }
                 } else if let Some(winner) = f.winner() {
-                    if f.players[winner].hp == 100 {
+                    if (0..f.players.len()).all(|i| f.side(i) != winner || f.players[i].hp == HEALTH) {
                         "perfect"
                     } else if winner == 1 && f.mode == Mode::Arcade {
                         "lose"
@@ -254,6 +371,11 @@ impl Screen<'_> {
                     "draw"
                 };
                 self.centered(name, 192.);
+                if let Some(winner) = f.winner().filter(|_| n >= 45 && f.mode.group()) {
+                    let first = (0..f.players.len()).find(|&i| f.side(i) == winner).unwrap_or(0);
+                    let side = if f.mode == Mode::Teams { ["TEAM 1", "TEAM 2"][winner] } else { SEATS[first] };
+                    self.caption(side, 260., 3.);
+                }
                 if f.finished() && n >= 45 && f.mode != Mode::Demo {
                     self.tile("start/0", 208., 336.);
                 }
@@ -270,6 +392,10 @@ impl Screen<'_> {
                     self.tile("pause/5", 200., y);
                 }
             }
+            self.label("EXIT GAME", 232., 328., 2.);
+            if g.pause_choice == 3 {
+                self.tile("pause/5", 200., 328.);
+            }
         }
     }
 }
@@ -285,11 +411,12 @@ pub fn draw(g: &Bronx, size: [f32; 2], out: &mut Vec<Draw>) {
     let active = h.min(w / aspect);
     let offset = [(w - active * aspect) / 2., (h - active) / 2.];
     let mut screen = Screen { sprites: &g.sprites, out, offset, scale: [active * aspect / 704., active / 480.] };
-    if matches!(g.page, Page::Title | Page::Mode | Page::Select(_) | Page::Ending(_)) {
+    if matches!(g.page, Page::Title | Page::Mode | Page::Humans | Page::Online | Page::Select(_) | Page::Ending(_)) {
         screen.out.push(Draw::Rect { at: [0., 0., w, h], round: 0., color: BLACK });
     }
     match g.page {
-        Page::Title | Page::Mode => screen.title(g),
+        Page::Title | Page::Mode | Page::Humans => screen.title(g),
+        Page::Online => screen.online(g),
         Page::Select(i) => screen.select(g, i),
         Page::Ending(_) => {
             screen.out.push(Draw::Image {
@@ -306,6 +433,9 @@ pub fn draw(g: &Bronx, size: [f32; 2], out: &mut Vec<Draw>) {
                 screen.battle(g, f);
             }
         }
+    }
+    if g.online.stalled > 30 {
+        screen.caption("WAITING FOR THE OTHER PLAYERS", 400., 1.);
     }
     if matches!(g.page, Page::Battle | Page::Arena | Page::Gallery) {
         let [dx, dy] = screen.offset;

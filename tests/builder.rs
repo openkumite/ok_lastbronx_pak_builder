@@ -30,7 +30,7 @@ fn advertises_one_disc_and_embeds_the_sdk_game() {
     let [disc] = game.inputs else { panic!("one disc") };
     assert_eq!((game.id, disc.id, disc.required, disc.kind), ("lastbronx", "lastbronx", true, InputKind::Image));
     assert_eq!(game.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(game.data, 3);
+    assert_eq!(game.data, 4);
     assert_eq!(disc.optional.iter().map(|p| p.id).collect::<Vec<_>>(), ["music", "movies"]);
     let wasm = LastBronx.logic();
     assert!(wasm.starts_with(b"\0asm"));
@@ -101,9 +101,12 @@ fn verify(path: &Path, music: bool, movies: bool) -> Result<()> {
     let rows = |name: &str| index[name].as_array().unwrap();
     assert_eq!(rows("fighters").len(), 9);
     assert_eq!(rows("arenas").len(), 9);
-    assert_eq!(rows("throws").len(), 9);
-    for bank in rows("throws") {
-        assert_eq!(bank.as_array().unwrap().len(), 3);
+    assert_eq!(rows("combat").len(), 9);
+    for style in rows("combat") {
+        for part in ["actions", "commands", "moves", "spheres"] {
+            assert!(style[part].as_array().is_some_and(|list| !list.is_empty()), "{part}");
+        }
+        assert!(style["throws"].as_object().is_some_and(|throws| throws.len() >= 3));
     }
     assert_eq!(rows("music").len(), if music { 22 } else { 0 });
     assert_eq!(rows("movies").len(), if movies { 10 } else { 0 });

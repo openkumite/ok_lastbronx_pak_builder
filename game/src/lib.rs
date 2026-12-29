@@ -1,8 +1,8 @@
 //! Last Bronx for OpenKumite. All assets come from the player's own Saturn disc.
-mod banks;
 mod fight;
 mod grapple;
 mod moves;
+mod online;
 mod scenery;
 mod screens;
 mod ui;
@@ -16,8 +16,29 @@ use serde::Deserialize;
 const COUNT: usize = 9;
 // Portrait positions follow SEL_NA, independent of the converter's model order.
 const GRID: [usize; 8] = [4, 1, 6, 2, 7, 0, 3, 5];
-const MENU: [&str; 5] = ["ARCADE", "VS CPU", "VS PLAYER", "PRACTICE", "MOTION GALLERY"];
-const MODES: [Mode; 4] = [Mode::Arcade, Mode::Solo, Mode::Versus, Mode::Practice];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Arcade,
+    Solo,
+    Versus,
+    Teams,
+    Free,
+    Online,
+    Practice,
+    Gallery,
+    Exit,
+}
+const MENU: [Item; 9] = [
+    Item::Arcade,
+    Item::Solo,
+    Item::Versus,
+    Item::Teams,
+    Item::Free,
+    Item::Online,
+    Item::Practice,
+    Item::Gallery,
+    Item::Exit,
+];
 const ART: [&str; COUNT] = ["YOKO", "JOE", "NAGI", "KURO", "YUSA", "TOM", "LISA", "ZAI", "RED"];
 const NAMES: [&str; COUNT] = ["YOKO", "JOE", "NAGI", "KUROSAWA", "YUSAKU", "TOMMY", "LISA", "ZAIMOKU", "RED EYE"];
 
@@ -28,8 +49,7 @@ struct Catalog {
     fighters: Vec<Fighter>,
     arenas: Vec<Arena>,
     images: Vec<Picture>,
-    throws: [Vec<grapple::Pair>; COUNT],
-    travel: [moves::Travel; COUNT],
+    combat: [std::rc::Rc<moves::Style>; COUNT],
     sprites: std::collections::BTreeMap<String, [u32; 4]>,
 }
 #[derive(Deserialize)]
@@ -69,18 +89,9 @@ impl Catalog {
             );
         }
         ensure!(
-            c.throws.iter().all(|v| v.len() == 3 && v.iter().all(grapple::Pair::valid)),
-            "Invalid paired motion data"
+            c.combat.iter().zip(&c.fighters).all(|(s, f)| s.valid(f.models[0].clips.len())),
+            "Invalid move data. Rebuild the pak from the disc"
         );
-        for (i, ids) in banks::TRAVEL.iter().enumerate() {
-            for (&n, path) in ids.iter().zip(&c.travel[i]) {
-                let clip = c.fighters[i].models[0].clips.get(n as usize);
-                ensure!(
-                    (2..=360).contains(&path.len()) && clip.is_some_and(|(_, frames)| *frames as usize == path.len()),
-                    "Invalid motion track"
-                );
-            }
-        }
         Ok(c)
     }
     // Red Eye has two illustrations. The other endings have three.
@@ -103,6 +114,9 @@ struct Pick {
 enum Page {
     Title,
     Mode,
+    /// How many people play a match of four.
+    Humans,
+    Online,
     Select(usize),
     Arena,
     Battle,
@@ -116,7 +130,10 @@ struct Bronx {
     view: view::View,
     page: Page,
     cursor: usize,
-    picks: [Pick; 2],
+    picks: [Pick; 4],
+    /// People in a match of four. The computer plays the others.
+    humans: usize,
+    online: online::Online,
     arena: usize,
     clock: u32,
     game: Option<Fight>,
@@ -130,6 +147,9 @@ struct Bronx {
     track: u8,
     art: Option<String>,
 }
+
+const PICKS: [Pick; 4] =
+    [Pick { id: 4, costume: 0 }, Pick { id: 1, costume: 0 }, Pick { id: 6, costume: 0 }, Pick { id: 5, costume: 0 }];
 
 fn cycle(n: usize, delta: isize, len: usize) -> usize {
     (n as isize + delta).rem_euclid(len as isize) as usize
@@ -145,8 +165,9 @@ impl Bronx {
     fn open() -> Result<Self> {
         let mut data = Catalog::load()?;
         let sprites = screens::Sprites::load(std::mem::take(&mut data.sprites))?;
-        for i in 0..8 {
-            view::image(20 + i, &format!("assets/vfx/{:02}.png", 14 + 2 * i))?;
+        // Six images of a guard flash, then six of a hit burst.
+        for i in 0..12 {
+            view::image(20 + i, &format!("assets/vfx/{:02}.png", 30 + i))?;
         }
         Ok(Self {
             data,
@@ -154,7 +175,9 @@ impl Bronx {
             view: Default::default(),
             page: Page::Title,
             cursor: 0,
-            picks: [Pick { id: 4, costume: 0 }, Pick { id: 1, costume: 0 }],
+            picks: PICKS,
+            humans: 1,
+            online: online::Online::load(),
             arena: 0,
             clock: 0,
             game: None,
@@ -173,7 +196,7 @@ impl Bronx {
         let track = match self.page {
             Page::Battle => [6, 7, 8, 9, 10, 5, 11, 12, 13][self.arena],
             Page::Ending(_) => 17,
-            Page::Title | Page::Mode => 3,
+            Page::Title | Page::Mode | Page::Humans | Page::Online => 3,
             _ => 4,
         };
         if track == self.track {
@@ -192,6 +215,9 @@ impl Bronx {
     fn go(&mut self, page: Page) {
         self.page = page;
         self.clock = 0;
+        if !matches!(page, Page::Select(_) | Page::Arena | Page::Battle) {
+            self.online.leave();
+        }
         if page != Page::Battle {
             self.game = None;
             sdk::share_keyboard(false);
@@ -208,25 +234,41 @@ impl Bronx {
             self.picks[1] = Pick { id, costume: 0 };
             self.arena = id;
         }
-        if self.picks[0] == self.picks[1] {
-            self.picks[1].costume = (self.picks[0].costume + 1) % 3;
+        let count = if mode.group() { 4 } else { 2 };
+        // Nobody looks the same. With three costumes a fourth twin is the only one who may.
+        for i in 1..count {
+            for _ in 0..2 {
+                if self.picks[..i].contains(&self.picks[i]) {
+                    self.picks[i].costume = (self.picks[i].costume + 1) % 3;
+                }
+            }
         }
         if mode == Mode::Solo || mode == Mode::Demo {
             self.cursor = 1;
         }
-        let mut fight = Fight::new(mode, self.picks.map(|p| p.id), self.picks.map(|p| self.data.travel[p.id].clone()));
-        fight.throws = self.picks.map(|p| self.data.throws[p.id].clone());
+        let picks = &self.picks[..count];
+        let styles: Vec<_> = picks.iter().map(|p| self.data.combat[p.id].clone()).collect();
+        let bodies = picks.iter().enumerate().map(|(i, &p)| self.view.body(&self.data, p, i));
+        let bodies = match bodies.collect::<Result<Vec<_>>>() {
+            Ok(b) => b,
+            Err(e) => return sdk::exit(&format!("{e:#}")),
+        };
+        let ids: Vec<_> = picks.iter().map(|p| p.id).collect();
+        let mut fight = Fight::new(mode, ids, styles, bodies);
+        if mode.group() {
+            fight.humans = self.humans;
+        }
         self.game = Some(fight);
-        sdk::share_keyboard(mode == Mode::Versus);
+        sdk::share_keyboard(self.local(mode) > 1);
         self.go(Page::Battle);
     }
     fn battle(&mut self, input: &Input) {
         let Some(game) = &mut self.game else { return };
         if game.paused {
-            if let Some(&(_, key)) = input.keys.first() {
+            if let Some(&(player, key)) = input.keys.first() {
                 match key {
                     Key::Up | Key::Down => {
-                        self.pause_choice = cycle(self.pause_choice, if key == Key::Up { -1 } else { 1 }, 3);
+                        self.pause_choice = cycle(self.pause_choice, if key == Key::Up { -1 } else { 1 }, 4);
                         play("sfx/SELE_05", 0.35);
                         return;
                     }
@@ -237,6 +279,14 @@ impl Bronx {
                                 self.go(Page::Select(0));
                             }
                             2 => self.go(Page::Title),
+                            3 => {
+                                // Online only the one who asked closes the game.
+                                let mine = self.online.seat.is_none_or(|seat| seat == usize::from(player));
+                                self.go(Page::Title);
+                                if mine {
+                                    sdk::exit("");
+                                }
+                            }
                             _ => {
                                 game.paused = false;
                                 sdk::duck(false);
@@ -283,9 +333,21 @@ impl Bronx {
         }
     }
     fn demo(&mut self) {
-        self.picks = [Pick { id: 1, costume: 0 }, Pick { id: 3, costume: 1 }];
+        self.picks[..2].copy_from_slice(&[Pick { id: 1, costume: 0 }, Pick { id: 3, costume: 1 }]);
         self.arena = 5;
         self.start(Mode::Demo);
+    }
+    /// Choose fighters for a mode.
+    fn begin(&mut self, item: Item) {
+        self.cursor = MENU.iter().position(|&i| i == item).unwrap_or(0);
+        self.bout = 0;
+        self.picks = PICKS;
+        self.arena = 0;
+        self.go(Page::Select(0));
+    }
+    /// How many fighters the players choose.
+    fn choosers(&self) -> usize {
+        if matches!(MENU[self.cursor], Item::Teams | Item::Free) { self.humans } else { 2 }
     }
     fn menu(&mut self, key: Key) {
         let by = match key {
@@ -299,7 +361,7 @@ impl Bronx {
             Page::Title => match key {
                 Key::Button(2) => self.demo(),
                 Key::Button(3) => {
-                    self.picks = [Pick { id: 4, costume: 0 }, Pick { id: 5, costume: 0 }];
+                    self.picks[..2].copy_from_slice(&[Pick { id: 4, costume: 0 }, Pick { id: 5, costume: 0 }]);
                     self.arena = 5;
                     self.start(Mode::Solo);
                 }
@@ -316,13 +378,21 @@ impl Bronx {
             Page::Mode => match key {
                 Key::Up | Key::Down | Key::Left | Key::Right => self.cursor = cycle(self.cursor, by, MENU.len()),
                 Key::Back => self.go(Page::Title),
-                _ if confirm => {
-                    self.bout = 0;
-                    self.picks = [Pick { id: 4, costume: 0 }, Pick { id: 1, costume: 0 }];
-                    self.go(Page::Select(0));
-                }
+                _ if confirm => match MENU[self.cursor] {
+                    Item::Exit => sdk::exit(""),
+                    Item::Online => self.go(Page::Online),
+                    Item::Teams | Item::Free => self.go(Page::Humans),
+                    item => self.begin(item),
+                },
                 _ => {}
             },
+            Page::Humans => match key {
+                Key::Up | Key::Down | Key::Left | Key::Right => self.humans = 1 + cycle(self.humans - 1, by, 4),
+                _ if back => self.go(Page::Mode),
+                _ if confirm => self.begin(MENU[self.cursor]),
+                _ => {}
+            },
+            Page::Online => self.online_key(key),
             Page::Select(side) => {
                 let p = &mut self.picks[side];
                 let position = GRID.iter().position(|id| *id == p.id).unwrap_or(7);
@@ -331,29 +401,32 @@ impl Bronx {
                     Key::Left | Key::Right => p.id = GRID[position ^ 1],
                     Key::Button(4) => p.id = if p.id == 8 { 4 } else { 8 },
                     Key::Button(0 | 1) => p.costume = cycle(p.costume, by, 3),
-                    _ if back => self.go(if side == 1 { Page::Select(0) } else { Page::Mode }),
-                    _ if confirm => {
-                        if self.cursor == 4 {
+                    _ if back => self.go(if side > 0 { Page::Select(side - 1) } else { Page::Mode }),
+                    _ if confirm => match MENU[self.cursor] {
+                        Item::Gallery => {
                             self.clip = 0;
                             self.paused = false;
                             self.yaw = -0.65;
                             self.zoom = 3.9;
                             self.go(Page::Gallery);
-                        } else if self.cursor == 0 {
-                            self.start(Mode::Arcade)
-                        } else if side == 0 {
-                            self.go(Page::Select(1))
-                        } else {
-                            self.go(Page::Arena)
                         }
-                    }
+                        Item::Arcade => self.start(Mode::Arcade),
+                        _ if side + 1 < self.choosers() => self.go(Page::Select(side + 1)),
+                        _ => self.go(Page::Arena),
+                    },
                     _ => {}
                 }
             }
             Page::Arena => match key {
                 Key::Up | Key::Down | Key::Left | Key::Right => self.arena = cycle(self.arena, by, COUNT),
-                _ if back => self.go(Page::Select(1)),
-                _ if confirm => self.start(MODES[self.cursor]),
+                _ if back => self.go(Page::Select(self.choosers() - 1)),
+                _ if confirm => self.start(match MENU[self.cursor] {
+                    Item::Versus => Mode::Versus,
+                    Item::Teams => Mode::Teams,
+                    Item::Free => Mode::Free,
+                    Item::Practice => Mode::Practice,
+                    _ => Mode::Solo,
+                }),
                 _ => {}
             },
             Page::Gallery => match key {
@@ -379,6 +452,17 @@ impl Bronx {
         }
     }
     fn tick(&mut self, input: &Input) {
+        if self.online.open {
+            if let Some(input) = self.sync(input) {
+                self.play(&input);
+            }
+        } else {
+            self.online_text(&input.text);
+            self.play(input);
+        }
+        self.music();
+    }
+    fn play(&mut self, input: &Input) {
         if self.page == Page::Battle {
             self.battle(input);
         } else {
@@ -393,7 +477,8 @@ impl Bronx {
             if self.page != Page::Gallery || !self.paused {
                 self.clock = self.clock.wrapping_add(1);
             }
-            let tag = input.pads[0] & button::TAG != 0;
+            // Online the button already came as a key.
+            let tag = input.pads[0] & button::TAG != 0 && !self.online.open;
             if tag && !self.tag_held && matches!(self.page, Page::Select(_)) {
                 self.menu(Key::Button(4));
             } else if let Some(&(_, key)) = input.keys.first() {
@@ -405,7 +490,6 @@ impl Bronx {
             }
             self.tag_held = tag;
         }
-        self.music();
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let aspect = screens::aspect(size);
@@ -413,9 +497,9 @@ impl Bronx {
         match self.page {
             Page::Battle => {
                 let f = self.game.as_ref().context("Missing match")?;
-                camera = Some(self.view.battle(&self.data, self.picks, self.arena, f, aspect)?);
+                camera = Some(self.view.battle(&self.data, &self.picks, self.arena, f, aspect)?);
             }
-            Page::Title | Page::Mode | Page::Select(_) => sdk::scene::show(None),
+            Page::Title | Page::Mode | Page::Humans | Page::Online | Page::Select(_) => sdk::scene::show(None),
             Page::Ending(n) => {
                 sdk::scene::show(None);
                 let path = self.data.painting(self.picks[0].id, n).context("Missing ending picture")?;

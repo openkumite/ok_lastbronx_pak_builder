@@ -5,8 +5,8 @@ disc, MK-81078**. The game is a Rust reimplementation compiled to WebAssembly fo
 a BIOS or Saturn emulator. The builder reads graphics and tables from the disc and omits the original
 executables from the pak. Keep the resulting pak for your own use.
 
-Version 0.3.0 uses pak data version 3. Rebuild earlier paks from the disc to include the screen atlas,
-arena barriers, attack paths and paired throws.
+This version uses pak data version 4. Rebuild earlier paks from the disc to include every fighter's full
+move list, command inputs, collision shapes and throws.
 
 ## Build and play
 
@@ -41,20 +41,24 @@ during the demo to take over.
 | Action | Solo keyboard | Pad |
 | --- | --- | --- |
 | Approach or retreat | Left / Right | Left / Right |
-| Circle the opponent | Up / Down | Up / Down |
-| Fast weapon strike | U | 1 |
+| Dash | Tap Left or Right twice | Tap Left or Right twice |
+| Jump, crouch | Up, Down | Up, Down |
+| Punch (weapon) | U | 1 |
 | Kick | I | 2 |
 | Guard | J | 3 |
-| Power strike | K | 4 |
-| Sweep | Down + I | Down + 2 |
+| Kick + guard | K | 4 |
 | Low guard | Down + J | Down + 3 |
 | Throw at close range | U + J | 1 + 3 |
+| Pounce on a fighter on the ground | Up + U | Up + 1 |
+| Change target (four fighters) | TAG button | TAG |
 | Pause or confirm pause menu choice | Enter | Start |
 | Restart while paused | J | 3 |
 | Return to title during a fight | Esc | Back |
 
-For the other two throws, hold Left or Right, or hold Down, while pressing strike and guard together.
-The pause menu lets you resume, return to character select or leave for the title.
+Each fighter has its own strings, directional moves and throws, entered as on the Saturn. Catching an opponent
+during an attack does half as much damage again.
+The pause menu lets you resume, return to character select, leave for the title or exit the game.
+**Exit Game** is also the last entry of the main menu.
 
 **Arcade** takes you through the other eight fighters. Win two rounds per match and press Enter to advance or retry.
 Clear the ladder for your fighter's ending illustrations. In **VS CPU** and **VS Player** choose both fighters
@@ -63,10 +67,34 @@ and the arena. A knockout or the most health after 30 seconds wins the round. A 
 For two players on one keyboard, player one uses WASD and F, G, V, B. Player two uses the arrows and the
 semicolon, quote, period and slash keys. Both can use gamepads.
 
+**2 vs 2** and **Free For All** put four fighters in the arena. Choose how many people play, one to four, and the
+computer plays the others. Players 1 and 2 are a team against 3 and 4. Teammates cannot hurt each other, and a side
+loses the round when all its fighters are down. You face one opponent at a time and turn to the next when that one
+falls, or when you press TAG. A guard only stops attacks from the front. Two players can share the keyboard.
+Players 3 and 4 need gamepads.
+
 **Free practice** has no timer. The stationary opponent recovers after two seconds without a hit.
 
 **Motion Gallery** lets you inspect each costume and animation. Use Left / Right to orbit, Up / Down to zoom,
 U / I to cycle clips, J to pause and K to change arena. Enter returns to fighter selection.
+
+## Online
+
+**Online** plays 1 vs 1, 2 vs 2 or Free For All between two to four computers, one player on each. The players
+meet through a [matchbox](https://github.com/johanhelsing/matchbox) server, which one of you runs:
+
+```sh
+cargo install matchbox_server
+matchbox_server 0.0.0.0:3536
+```
+
+Everyone enters the same server address (`ws://HOST:3536`), room code and number of players. One creates the room and
+the others join. The game starts when all are there, and the computer plays any fighter left over in a match of four.
+Each player then chooses a fighter in turn, and player 1 the stage. All need the same pak and OpenKumite version.
+A match waits for the slowest connection, and ends when somebody leaves.
+
+No server is included, and there is no STUN or TURN server, so players must be able to reach each other directly, as on
+one local network or a VPN.
 
 ## Fidelity and limitations
 
@@ -76,11 +104,11 @@ The builder decodes the title, menus, portraits, HUD, battle messages and railin
 The renderer composes these graphics from game state. A regression test compares the title with the
 start prompt visible at 704 × 480 against the reference RGBA hash.
 
-The 60 Hz simulation follows recorded movement tracks for forward and backward steps, four basic attacks
-per fighter and three paired throws per fighter. Move assignments, hit frames, reach, guard rules, damage,
-throw timing, CPU decisions, camera, stage boundaries, scrolling and audio cues still need verification.
-Combat uses a subset of the moves. Some menus and modes differ from the original. Movie playback,
-the original options, save data and network multiplayer are unimplemented.
+The game is a native reimplementation, not an emulator. Its 60 Hz simulation uses each fighter's moves, command
+inputs, hit timing, damage, collision shapes and throws from the disc, with launches, juggles, counter hits,
+guard rules and pounces written in Rust. CPU decisions, the camera and audio cues are our own and differ from the
+original, as do some menus. Four-player matches and online play are additions that the original did not have.
+Survival, Time Attack, movie playback, the original options and save data are unimplemented.
 
 ## Development
 
@@ -95,7 +123,7 @@ the original options, save data and network multiplayer are unimplemented.
   `sh macos/bundle.sh` with a sibling OpenKumite checkout. The resulting local app contains your game data.
 
 Run `sh check.sh` for formatting, Clippy and tests. The following optional inputs exercise the disc conversion
-with and without media, verify checksums and paths, load every costume, animation, arena and ending, check attack paths and throws on both sides, and render
+with and without media, verify checksums and paths, load every costume, animation, arena and ending, run every move and throw, and render
 the title, fight and pause screens with the engine.
 
 ```sh
@@ -103,5 +131,7 @@ LASTBRONX_DISC="/path/to/Last Bronx (USA).cue" \
 OK_LASTBRONX_PAK="$PWD/out/lastbronx.pak" \
 OPENKUMITE="/path/to/openkumite" sh check.sh
 ```
+
+Two tests feed random input to fights and menus. Set `LASTBRONX_FUZZ=5000` to run that many seeds instead of 60.
 
 [MIT](LICENSE). Unofficial project, unaffiliated with Sega. Last Bronx belongs to its respective owners.

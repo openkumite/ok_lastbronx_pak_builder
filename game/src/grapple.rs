@@ -1,120 +1,137 @@
 //! Synchronized close-range attacks. The two roots share a coordinate system
 //! in which the receiving fighter starts at the origin looking along +X.
-use crate::fight::{Action, Event, Fight, Impact, Mode};
-use glam::Vec2;
-use kumite_sdk::button::{DOWN, LEFT, RIGHT};
+use crate::{
+    fight::{Action, Event, Fight, Impact, Mode},
+    moves::UNIT,
+};
+use glam::{Vec2, Vec3};
 use serde::Deserialize;
+
+const RANGE: f32 = 1.45;
 
 #[derive(Clone, Deserialize)]
 pub struct Pair {
     pub clips: [String; 2],
-    pub paths: [Vec<[i32; 2]>; 2],
-    pub land: usize,
+    pub paths: [Vec<[i32; 3]>; 2],
+    /// Ticks on screen for both motions.
+    pub frames: usize,
+    /// Damage and its tick. Unused entries deal none.
+    pub hits: Vec<[u16; 2]>,
+    /// The attacker also ends up on the ground.
+    pub down: bool,
 }
 impl Pair {
     pub fn valid(&self) -> bool {
-        let [a, b] = &self.paths;
-        (20..=360).contains(&a.len()) && (20..=360).contains(&b.len()) && self.land < b.len()
+        self.paths.iter().all(|p| (20..=360).contains(&p.len())) && (20..=800).contains(&self.frames)
     }
-    fn length(&self) -> usize {
-        self.paths[0].len().max(self.paths[1].len())
+    /// Some attackers have a few frames of approach before the shared part starts.
+    fn frame(&self, actor: usize, tick: usize) -> usize {
+        let lead = self.paths[0].len().saturating_sub(self.paths[1].len());
+        let frame = tick * self.paths[0].len() / self.frames;
+        frame.saturating_sub(if actor == 1 { lead } else { 0 }).min(self.paths[actor].len() - 1)
     }
-    fn position(&self, actor: usize, frame: usize) -> Vec2 {
-        let path = &self.paths[actor];
-        let [x, z] = path[frame.min(path.len() - 1)];
-        Vec2::new(x as f32, z as f32) * (0.004 / 65536.)
+    fn position(&self, actor: usize, tick: usize) -> Vec2 {
+        let [x, _, z] = self.paths[actor][self.frame(actor, tick)];
+        Vec2::new(x as f32, z as f32) * (UNIT / 65536.)
     }
 }
 
 pub struct Grapple {
     attacker: usize,
-    variant: usize,
+    victim: usize,
+    code: u8,
     origin: Vec2,
     axis: Vec2,
     tick: usize,
 }
 
 impl Grapple {
+    pub fn holds(&self, i: usize) -> bool {
+        self.attacker == i || self.victim == i
+    }
     pub fn camera_axis(&self) -> Vec2 {
         if self.attacker == 0 { -self.axis } else { self.axis }
     }
 }
 
 impl Fight {
-    fn check_grab(&self, pads: [u16; 2]) -> Option<Grapple> {
-        if self.players[0].pos.distance(self.players[1].pos) > 1.39 {
-            return None;
+    /// Try a throw command. Its top digit says whether it catches standing (1) or crouching (2) opponents.
+    pub fn grab(&mut self, attacker: usize, id: u16) -> bool {
+        let foe = self.players[attacker].foe;
+        let victim = &self.players[foe];
+        let stance = if victim.crouched() { 2 } else { 1 };
+        if self.grapples.iter().any(|g| g.holds(attacker) || g.holds(foe))
+            || victim.hp == 0
+            || self.players[attacker].pos.distance(victim.pos) > RANGE
+            || !matches!(victim.action, Action::Stance(_))
+            || id >> 12 & stance == 0
+        {
+            return false;
         }
-        let can = [0, 1].map(|i| {
-            let chord = 5; // strike + guard
-            pads[i] & chord == chord
-                && self.previous[i] & chord != chord
-                && matches!(self.players[i].action, Action::Idle | Action::Step(_) | Action::Block(_))
-        });
-        let attacker = match can {
-            [true, false] => 0,
-            [false, true] => 1,
-            _ => return None,
-        };
-        let defender = 1 - attacker;
-        if matches!(self.players[defender].action, Action::Attack(_) | Action::Down) {
-            return None;
-        }
-        let variant = if pads[attacker] & DOWN != 0 {
-            2
-        } else if pads[attacker] & (LEFT | RIGHT) != 0 {
-            1
-        } else {
-            0
-        };
-        let pair = self.throws[attacker].get(variant)?;
-        let axis = if attacker == 0 { -self.axis() } else { self.axis() };
-        let mid = (self.players[0].pos + self.players[1].pos) * 0.5;
+        let code = id as u8;
+        let Some(pair) = self.styles[attacker].throws.get(&code) else { return false };
+        let axis = self.between(foe, attacker);
+        let mid = (self.players[attacker].pos + victim.pos) * 0.5;
         let origin = mid - axis.rotate(pair.position(0, 0)) * 0.5;
-        Some(Grapple { attacker, variant, origin, axis, tick: 0 })
+        self.grapples.push(Grapple { attacker, victim: foe, code, origin, axis, tick: 0 });
+        true
+    }
+
+    fn pair(&self, g: &Grapple) -> Option<&Pair> {
+        self.styles[g.attacker].throws.get(&g.code)
     }
 
     pub fn throw_pose(&self, i: usize) -> Option<(&str, Vec2, usize)> {
-        let g = self.grapple.as_ref()?;
-        let p = &self.throws[g.attacker][g.variant];
+        let g = self.grapples.iter().find(|g| g.holds(i))?;
+        let p = self.pair(g)?;
         let actor = usize::from(i != g.attacker);
-        Some((&p.clips[actor], g.axis, g.tick.min(p.paths[actor].len() - 1)))
+        Some((&p.clips[actor], g.axis, p.frame(actor, g.tick)))
     }
 
-    pub fn grab(&mut self, pads: [u16; 2]) -> Option<Event> {
-        if self.grapple.is_none() {
-            self.grapple = self.check_grab(pads);
-        } else if let Some(g) = &mut self.grapple {
-            g.tick += 1;
+    /// Advance the running throws.
+    pub fn throw(&mut self) -> Event {
+        let mut event = Event::None;
+        for g in std::mem::take(&mut self.grapples) {
+            if self.pull(&g, &mut event) {
+                self.grapples.push(Grapple { tick: g.tick + 1, ..g });
+            }
         }
-        let g = self.grapple.as_ref()?;
-        let pair = &self.throws[g.attacker][g.variant];
-        if g.tick >= pair.length() {
-            self.grapple = None;
-            self.space();
-            return Some(Event::None);
-        }
-        let victim = 1 - g.attacker;
-        let positions = [0, 1].map(|i| g.origin + g.axis.rotate(pair.position(i, g.tick)));
+        event
+    }
+
+    /// One tick of a throw. Returns whether it goes on.
+    fn pull(&mut self, g: &Grapple, event: &mut Event) -> bool {
+        let Some(pair) = self.pair(g) else { return false };
+        let (attacker, victim, tick) = (g.attacker, g.victim, g.tick);
+        let positions = [0, 1].map(|i| g.origin + g.axis.rotate(pair.position(i, tick)));
+        let damage: u16 = pair.hits.iter().filter(|h| usize::from(h[1]) == tick).map(|h| h[0]).sum();
+        let (over, down) = (tick >= pair.frames, pair.down);
         // Shift the whole pair off the boundary without separating the hands.
         let mut offset = Vec2::ZERO;
         for point in positions {
             let at = point + offset;
             offset += at.clamp_length_max(crate::fight::RADIUS) - at;
         }
-        for (p, point) in [g.attacker, victim].into_iter().zip(positions) {
+        for (p, point) in [attacker, victim].into_iter().zip(positions) {
             self.players[p].reset_motion(point + offset);
         }
-        if g.tick != pair.land {
-            return Some(Event::None);
+        if damage > 0 {
+            let b = &mut self.players[victim];
+            b.hp = b.hp.saturating_sub(damage as u8);
+            if self.mode == Mode::Practice {
+                b.hp = b.hp.max(1)
+            }
+            self.quiet = 0;
+            self.impact = Some(Impact { point: Vec3::new(b.pos.x, 0.8, b.pos.y), blocked: false, age: 0 });
+            *event = Event::Hit;
         }
-        let b = &mut self.players[victim];
-        b.hp = b.hp.saturating_sub(30);
-        if self.mode == Mode::Practice {
-            b.hp = b.hp.max(1)
+        if over {
+            self.players[victim].set(Action::Lie);
+            if down {
+                self.players[attacker].set(Action::Lie);
+            }
+            self.settle();
         }
-        self.quiet = 0;
-        self.impact = Some(Impact { point: b.pos, low: true, blocked: false, age: 0 });
-        Some(Event::Hit)
+        !over
     }
 }
