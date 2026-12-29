@@ -4,7 +4,10 @@
 use crate::moves::{BLOCK, HISTORY, Move, Pounce, Reaction, SPEED, Style, TURN, UNIT, act, numpad};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 use kumite_sdk::{Input, Key, button::*};
-use std::rc::Rc;
+use std::sync::Arc;
+
+mod guest;
+pub use guest::Guest;
 
 pub const CLOCK: u16 = 30 * 60;
 pub const HEALTH: u8 = 144;
@@ -437,7 +440,15 @@ pub struct Ball {
     pub joint: u8,
 }
 /// Poses a fighter's collision spheres: position, facing, motion, frame and hip height.
-pub type Body = Rc<dyn Fn(Vec2, Vec2, &Move, f32, Option<f32>) -> Vec<Ball>>;
+pub type Body = Arc<dyn Fn(Vec2, Vec2, &Move, f32, Option<f32>) -> Vec<Ball> + Send + Sync>;
+
+/// How near a pounce has to come down.
+const STOMP: f32 = 1.4;
+
+/// How long a guard shakes.
+fn guard_stun(damage: u8) -> u16 {
+    ((3 * u16::from(damage) + 23) / 4).clamp(11, 23)
+}
 
 /// Closest approach of two spheres over a tick, less their radii.
 fn clearance(a: [&Ball; 2], b: [&Ball; 2]) -> f32 {
@@ -447,8 +458,11 @@ fn clearance(a: [&Ball; 2], b: [&Ball; 2]) -> f32 {
     (from + step * t).length() - a[1].r - b[1].r
 }
 
+#[derive(Clone)]
 pub struct Fight {
     pub mode: Mode,
+    /// How far from the middle the arena ends.
+    pub radius: f32,
     pub players: Vec<Player>,
     /// Pads count for this many players. The computer plays the rest.
     pub humans: usize,
@@ -461,7 +475,7 @@ pub struct Fight {
     pub round: u16,
     pub ticks: u32,
     pub previous: [u16; 4],
-    pub styles: Vec<Rc<Style>>,
+    pub styles: Vec<Arc<Style>>,
     bodies: Vec<Body>,
     /// Last tick's spheres, because the original tests the path between two ticks.
     balls: Vec<Vec<Ball>>,
@@ -492,7 +506,7 @@ impl Fight {
     pub fn new(
         mode: Mode,
         ids: impl Into<Vec<usize>>,
-        styles: impl Into<Vec<Rc<Style>>>,
+        styles: impl Into<Vec<Arc<Style>>>,
         bodies: impl Into<Vec<Body>>,
     ) -> Self {
         // Where they start, and whom they face.
@@ -505,6 +519,7 @@ impl Fight {
         let players: Vec<_> = ids.into().into_iter().zip(spots).map(place).collect();
         Self {
             mode,
+            radius: RADIUS,
             styles: styles.into(),
             bodies: bodies.into(),
             balls: vec![vec![]; players.len()],
@@ -639,9 +654,9 @@ impl Fight {
     fn part(&mut self, i: usize, j: usize, each: f32) {
         let axis = self.between(i, j);
         let (from, to) = (self.players[i].pos - axis * each, self.players[j].pos + axis * each);
-        let a = from.clamp_length_max(RADIUS);
-        let b = (to + a - from).clamp_length_max(RADIUS);
-        self.players[i].pos = (a + b - (to + a - from)).clamp_length_max(RADIUS);
+        let a = from.clamp_length_max(self.radius);
+        let b = (to + a - from).clamp_length_max(self.radius);
+        self.players[i].pos = (a + b - (to + a - from)).clamp_length_max(self.radius);
         self.players[j].pos = b;
     }
     /// Bring everyone back inside the arena.
@@ -649,7 +664,8 @@ impl Fight {
         if self.players.len() == 2 {
             self.part(0, 1, 0.);
         } else {
-            self.players.iter_mut().for_each(|p| p.pos = p.pos.clamp_length_max(RADIUS));
+            let radius = self.radius;
+            self.players.iter_mut().for_each(|p| p.pos = p.pos.clamp_length_max(radius));
         }
     }
     pub fn posed(&self) -> Vec<Vec<Ball>> {
@@ -800,7 +816,7 @@ impl Fight {
                 target.foe = i;
             }
             if blocked {
-                let stun = ((3 * u16::from(blow.damage) + 23) / 4).clamp(11, 23);
+                let stun = guard_stun(blow.damage);
                 target.set(Action::Block(BLOCK[usize::from(blow.level)], stun));
                 target.duck = if blow.low() { 20 } else { 0 };
                 sound = Event::Guard;
@@ -868,7 +884,7 @@ impl Fight {
         }
         let (m, frame, _) = p.motion(&self.styles[i]);
         let pounce = m.pounce.as_ref().filter(|_| frame >= m.last())?;
-        let near = p.pos.distance(rival.pos) < 1.4;
+        let near = p.pos.distance(rival.pos) < STOMP;
         let hit = near
             && !self.busy[p.foe]
             && rival.hp > 0

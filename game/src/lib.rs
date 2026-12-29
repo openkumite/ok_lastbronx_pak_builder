@@ -1,21 +1,23 @@
 //! Last Bronx for OpenKumite. All assets come from the player's own Saturn disc.
-mod fight;
+// (its menus are for its own pak alone)
+#![cfg_attr(not(feature = "game"), allow(dead_code))]
+pub mod fight;
 mod grapple;
-mod moves;
+pub mod moves;
 mod online;
-mod scenery;
+pub mod scenery;
 mod screens;
 mod ui;
-mod view;
+pub mod view;
 
 use anyhow::{Context, Result, ensure};
 use fight::{Event, Fight, Mode};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, SoundFile, button};
 use serde::Deserialize;
 
-const COUNT: usize = 9;
+pub const COUNT: usize = 9;
 // Portrait positions follow SEL_NA, independent of the converter's model order.
-const GRID: [usize; 8] = [4, 1, 6, 2, 7, 0, 3, 5];
+pub const GRID: [usize; 8] = [4, 1, 6, 2, 7, 0, 3, 5];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
     Arcade,
@@ -40,43 +42,47 @@ const MENU: [Item; 9] = [
     Item::Exit,
 ];
 const ART: [&str; COUNT] = ["YOKO", "JOE", "NAGI", "KURO", "YUSA", "TOM", "LISA", "ZAI", "RED"];
-const NAMES: [&str; COUNT] = ["YOKO", "JOE", "NAGI", "KUROSAWA", "YUSAKU", "TOMMY", "LISA", "ZAIMOKU", "RED EYE"];
+/// The CD track of each arena.
+pub const SONGS: [u8; COUNT] = [6, 7, 8, 9, 10, 5, 11, 12, 13];
+pub const NAMES: [&str; COUNT] = ["YOKO", "JOE", "NAGI", "KUROSAWA", "YUSAKU", "TOMMY", "LISA", "ZAIMOKU", "RED EYE"];
 
 #[derive(Deserialize)]
-struct Catalog {
+pub struct Catalog {
     pack: String,
     format: u32,
-    fighters: Vec<Fighter>,
-    arenas: Vec<Arena>,
+    pub fighters: Vec<Fighter>,
+    pub arenas: Vec<Arena>,
     images: Vec<Picture>,
-    combat: [std::rc::Rc<moves::Style>; COUNT],
-    sprites: std::collections::BTreeMap<String, [u32; 4]>,
+    pub combat: [std::sync::Arc<moves::Style>; COUNT],
+    pub sprites: std::collections::BTreeMap<String, [u32; 4]>,
 }
 #[derive(Deserialize)]
-struct Picture {
+pub struct Picture {
     file: String,
 }
 #[derive(Deserialize)]
-struct Fighter {
-    code: String,
+pub struct Fighter {
+    pub code: String,
     weapon: String,
-    models: Vec<Model>,
+    pub models: Vec<Model>,
 }
 #[derive(Deserialize)]
-struct Model {
-    file: String,
-    clips: Vec<(String, u32)>,
+pub struct Model {
+    pub file: String,
+    pub clips: Vec<(String, u32)>,
 }
 #[derive(Deserialize)]
-struct Arena {
-    rail: String,
-    name: String,
-    file: String,
+pub struct Arena {
+    pub rail: String,
+    pub name: String,
+    pub file: String,
 }
 impl Catalog {
     fn load() -> Result<Self> {
-        let data = sdk::file("assets/manifest.json").context("Missing asset index")?;
-        let c: Self = serde_json::from_slice(&data)?;
+        Self::parse(&sdk::file("assets/manifest.json").context("Missing asset index")?)
+    }
+    pub fn parse(manifest: &[u8]) -> Result<Self> {
+        let c: Self = serde_json::from_slice(manifest)?;
         ensure!(
             c.pack == "lastbronx" && c.format == 1 && c.arenas.len() == COUNT && c.fighters.len() == COUNT,
             "This pak needs to be rebuilt from the USA disc"
@@ -105,9 +111,9 @@ impl Catalog {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Pick {
-    id: usize,
-    costume: usize,
+pub struct Pick {
+    pub id: usize,
+    pub costume: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +200,7 @@ impl Bronx {
     }
     fn music(&mut self) {
         let track = match self.page {
-            Page::Battle => [6, 7, 8, 9, 10, 5, 11, 12, 13][self.arena],
+            Page::Battle => SONGS[self.arena],
             Page::Ending(_) => 17,
             Page::Title | Page::Mode | Page::Humans | Page::Online => 3,
             _ => 4,
@@ -549,6 +555,7 @@ impl Game for App {
         }
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]

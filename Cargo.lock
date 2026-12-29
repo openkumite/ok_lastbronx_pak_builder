@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "lastbronx_pak"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "glam",
@@ -588,6 +588,7 @@ dependencies = [
  "kumite_assets",
  "kumite_pak",
  "kumite_sdk",
+ "ok_pak_common",
  "postcard",
  "serde",
  "serde_json",
@@ -754,11 +755,12 @@ dependencies = [
 
 [[package]]
 name = "ok_lastbronx_pak_builder"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "image",
  "kumite_pak",
+ "ok_converter_common",
  "ok_lastbronx_converter",
  "ok_pak_common",
  "serde_json",

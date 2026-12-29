@@ -12,7 +12,7 @@ use kumite_sdk::{
     self as sdk,
     scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex},
 };
-use std::{f32::consts::PI, rc::Rc};
+use std::{f32::consts::PI, sync::Arc};
 
 fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(file).with_context(|| format!("Missing {file}"))
@@ -26,7 +26,7 @@ pub fn image(id: u32, path: &str) -> Result<()> {
 
 struct Model {
     file: String,
-    data: Rc<ModelData>,
+    data: Arc<ModelData>,
     mesh: Vec<u32>,
     textures: Vec<u32>,
     vertices: Vec<Vertex>,
@@ -51,7 +51,7 @@ impl Model {
         let base = slot * 16;
         let mut model = Self {
             file: file.to_string(),
-            data: Rc::new(ModelData::empty()),
+            data: Arc::new(ModelData::empty()),
             mesh: vec![],
             textures: vec![],
             vertices: vec![],
@@ -106,7 +106,7 @@ impl Model {
             }
             data = ModelData::empty();
         }
-        model.data = Rc::new(data);
+        model.data = Arc::new(data);
         Ok(model)
     }
 
@@ -136,8 +136,28 @@ impl Model {
     }
 }
 
+/// The collision spheres of a fighter, posed the way they are drawn.
+pub fn body(model: Arc<ModelData>, spheres: &[[i32; 5]]) -> Body {
+    // The disc counts the parts of a stiff weapon apart, along the one joint it is drawn with.
+    let last = model.inverse_bind.len().saturating_sub(1);
+    // Drawing matrices start from the bind pose, so move the spheres there once.
+    let place = |&[x, y, z, r, joint]: &[i32; 5]| {
+        let at = Vec3::new(x as f32, y as f32, z as f32) / 65536.;
+        let at = model.inverse_bind.get(last.min(joint as usize))?.inverse().transform_point3(at);
+        Some(Ball { at, r: r as f32 * (UNIT / 65536.), joint: joint as u8 })
+    };
+    let rest: Vec<_> = spheres.iter().filter_map(place).collect();
+    Arc::new(move |pos, facing, m, frame, height| {
+        let name = format!("BAS_{:03}", m.clip);
+        // Clips were checked at load, so a failure only means no contact.
+        let bones = bones(&model, pos, facing, &name, height, |last| frame.min(last)).unwrap_or_default();
+        let ball = |b: &Ball| Some(Ball { at: bones.get(last.min(b.joint.into()))?.transform_point3(b.at), ..*b });
+        rest.iter().filter_map(ball).collect()
+    })
+}
+
 /// `height` replaces the motion's own hip height during jumps and falls.
-fn bones(
+pub fn bones(
     m: &ModelData,
     pos: Vec2,
     facing: Vec2,
@@ -192,20 +212,7 @@ impl View {
     /// The collision spheres of a fighter, posed the way they are drawn.
     pub fn body(&mut self, catalog: &Catalog, pick: Pick, player: usize) -> Result<Body> {
         let model = self.model(player + 1, &catalog.model(pick).file)?.data.clone();
-        // Drawing matrices start from the bind pose, so move the spheres there once.
-        let place = |&[x, y, z, r, joint]: &[i32; 5]| {
-            let at = Vec3::new(x as f32, y as f32, z as f32) / 65536.;
-            let at = model.inverse_bind.get(joint as usize)?.inverse().transform_point3(at);
-            Some(Ball { at, r: r as f32 * (UNIT / 65536.), joint: joint as u8 })
-        };
-        let rest: Vec<_> = catalog.combat[pick.id].spheres.iter().filter_map(place).collect();
-        Ok(Rc::new(move |pos, facing, m, frame, height| {
-            let name = format!("BAS_{:03}", m.clip);
-            // Clips were checked at load, so a failure only means no contact.
-            let bones = bones(&model, pos, facing, &name, height, |last| frame.min(last)).unwrap_or_default();
-            let ball = |b: &Ball| Some(Ball { at: bones.get(usize::from(b.joint))?.transform_point3(b.at), ..*b });
-            rest.iter().filter_map(ball).collect()
-        }))
+        Ok(body(model, &catalog.combat[pick.id].spheres))
     }
 
     fn show(&self, eye: Vec3, aim: Vec3, actors: &[Vec2], tick: u32, aspect: f32) -> Result<Scene> {

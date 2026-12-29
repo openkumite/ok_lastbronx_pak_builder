@@ -8,6 +8,9 @@ pub const UNIT: f32 = 0.004;
 /// Ticks of direction history. The longest command looks back 31.
 pub const HISTORY: usize = 64;
 
+/// `Move::kind` of an entrance, a victory or a defeat.
+pub const POSE: u8 = 11;
+
 /// Indices into `Style::actions`, which hides each fighter's own move numbers.
 pub mod act {
     pub const IDLE: u8 = 0;
@@ -22,6 +25,10 @@ pub mod act {
     pub const RISE: u8 = 0x13;
     pub const GUARD: u8 = 0x16;
     pub const LOW_GUARD: u8 = 0x17;
+    pub const ENTRANCE: u8 = 0x22;
+    /// The first of three.
+    pub const VICTORY: u8 = 0x28;
+    pub const DEFEAT: u8 = 0x2b;
     pub const LIE: u8 = 0x38;
     /// Struck while lying down.
     pub const STOMPED: u8 = 0x3a;
@@ -38,7 +45,7 @@ pub mod act {
 
 // The original's reaction tables, by hit level: 0-2 low, 3-7 middle, 8-12 high.
 pub const BLOCK: [u8; 13] = [0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1b, 0x21, 0x1e, 0x1f, 0x20, 0x1e, 0x21];
-const HIT: [u8; 13] = [0x44, 0x45, 0x46, 0x41, 0x42, 0x43, 0x3e, 0x3d, 0x3c, 0x3f, 0x40, 0x3e, 0x3d];
+pub const HIT: [u8; 13] = [0x44, 0x45, 0x46, 0x41, 0x42, 0x43, 0x3e, 0x3d, 0x3c, 0x3f, 0x40, 0x3e, 0x3d];
 const HIT_LOW: [u8; 13] = [0x41, 0x42, 0x43, 0x41, 0x42, 0x43, 0x3e, 0x3d, 0x3c, 0x3f, 0x40, 0x3e, 0x3d];
 const LAUNCH: [u8; 13] = [0x30, 0x30, 0x30, 0x2f, 0x2f, 0x2f, 0x2e, 0x2d, 0x2c, 0x2c, 0x2c, 0x2e, 0x2d];
 const SPECIAL: [u8; 16] = [0, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0, 0, 0];
@@ -127,6 +134,8 @@ impl Pounce {
 #[derive(Clone, Deserialize)]
 pub struct Move {
     pub clip: usize,
+    #[serde(default)]
+    pub kind: u8,
     pub flags: u32,
     /// Ticks on screen. The motion plays faster or slower to fit.
     pub frames: u16,
@@ -323,6 +332,7 @@ impl Style {
     pub fn get(&self, id: u8) -> &Move {
         static NONE: Move = Move {
             clip: 0,
+            kind: 0,
             flags: 0,
             frames: 1,
             path: vec![],
@@ -336,5 +346,11 @@ impl Style {
     }
     pub fn action(&self, action: u8) -> &Move {
         self.get(self.id(action))
+    }
+    /// What repeats after a pose: the disc has it right behind, and in no table. Poses of one clip share it.
+    pub fn hold(&self, pose: u8) -> Option<u8> {
+        let clip = self.get(pose).clip;
+        let same = (0..=u8::MAX).filter(|&id| self.get(id).kind == POSE && self.get(id).clip == clip);
+        same.filter_map(|id| id.checked_add(1)).find(|id| self.get(*id).kind == POSE && !self.actions.contains(id))
     }
 }

@@ -3,7 +3,7 @@ members = ["game"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -44,6 +44,7 @@ crate-type = ["cdylib"]
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json.workspace = true
 anyhow.workspace = true
+ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["disc"] }
 ok_lastbronx_converter = { git = "https://github.com/openkumite/ok_lastbronx_converter", branch = "main" }
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
 

@@ -14,9 +14,10 @@ fn pads(a: u16, b: u16) -> Input {
 }
 // The unit tests can run without the disc. This stand-in fighter has a high, a
 // middle and a low attack, the low one also following up the high one, and one throw.
-fn mock_style() -> std::rc::Rc<Style> {
+fn mock_style() -> std::sync::Arc<Style> {
     let still = |frames: u16| Move {
         clip: 0,
+        kind: 0,
         flags: 0,
         frames,
         path: vec![[0, 300 << 16, 0]; 41],
@@ -64,18 +65,19 @@ fn mock_style() -> std::rc::Rc<Style> {
         down: false,
     };
     let throw = Command { buttons: 5, window: 6, steps: vec![0x7e, 0xffff], moves: [0x1001, 0] };
-    std::rc::Rc::new(Style { actions, commands: vec![throw], moves, throws: [(1, pair)].into(), spheres: vec![] })
+    std::sync::Arc::new(Style { actions, commands: vec![throw], moves, throws: [(1, pair)].into(), spheres: vec![] })
 }
 fn mock_fight(mode: Mode, ids: impl Into<Vec<usize>>) -> Fight {
     let style = mock_style();
     assert!(style.valid(1));
     // A round torso, and a weapon that reaches one more meter.
-    let body: Body = std::rc::Rc::new(|pos: glam::Vec2, facing: glam::Vec2, m: &Move, frame: f32, _: Option<f32>| {
-        let ball = |ahead: f32, r, joint| Ball { at: (pos + facing * ahead).extend(1.).xzy(), r, joint };
-        // Reach out only around the tick that should hit.
-        let out = m.hits.iter().any(|h| frame / m.rate() > f32::from(h.start) + 0.5);
-        vec![ball(0., 0.6, 0), ball(if out { 1. } else { 0. }, 0.2, 15)]
-    });
+    let body: Body =
+        std::sync::Arc::new(|pos: glam::Vec2, facing: glam::Vec2, m: &Move, frame: f32, _: Option<f32>| {
+            let ball = |ahead: f32, r, joint| Ball { at: (pos + facing * ahead).extend(1.).xzy(), r, joint };
+            // Reach out only around the tick that should hit.
+            let out = m.hits.iter().any(|h| frame / m.rate() > f32::from(h.start) + 0.5);
+            vec![ball(0., 0.6, 0), ball(if out { 1. } else { 0. }, 0.2, 15)]
+        });
     let ids = ids.into();
     let count = ids.len();
     Fight::new(mode, ids, vec![style; count], vec![body; count])
@@ -186,7 +188,7 @@ fn a_reaction_moves_for_as_long_as_it_lasts() {
     let slow = Move { frames: 58, ..style.get(0x50).clone() };
     style.moves[0x50] = Some(slow);
     let mut f = close(Mode::Versus);
-    f.styles[1] = std::rc::Rc::new(style);
+    f.styles[1] = std::sync::Arc::new(style);
     f.players[1].set(Action::Hit(0x48));
     let mut last = 0.;
     for _ in 1..58 {
@@ -381,7 +383,7 @@ fn all_models_moves_stages_and_endings() -> Result<()> {
     // Away from a rival, every move must follow the disc's root path.
     for (id, style) in g.data.combat.iter().enumerate() {
         for button in [1, 2, 8, button::DOWN | 1, button::DOWN | 2] {
-            let none: Body = std::rc::Rc::new(|_, _, _: &Move, _, _| vec![]);
+            let none: Body = std::sync::Arc::new(|_, _, _: &Move, _, _| vec![]);
             let mut f =
                 Fight::new(Mode::Versus, [id, 0], [style.clone(), g.data.combat[0].clone()], [none.clone(), none]);
             f.phase = Phase::Play;

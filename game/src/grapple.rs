@@ -36,6 +36,7 @@ impl Pair {
     }
 }
 
+#[derive(Clone)]
 pub struct Grapple {
     attacker: usize,
     victim: usize,
@@ -48,6 +49,9 @@ pub struct Grapple {
 impl Grapple {
     pub fn holds(&self, i: usize) -> bool {
         self.attacker == i || self.victim == i
+    }
+    pub fn shift(&mut self, by: Vec2) {
+        self.origin += by;
     }
     pub fn camera_axis(&self) -> Vec2 {
         if self.attacker == 0 { -self.axis } else { self.axis }
@@ -88,6 +92,12 @@ impl Fight {
         Some((&p.clips[actor], g.axis, p.frame(actor, g.tick)))
     }
 
+    /// Whether the last blow of the first throw is done.
+    pub fn landed(&self) -> bool {
+        let hits = |g| Some(self.pair(g)?.hits.iter().filter(|h| h[0] > 0).map(|h| h[1].into()).max().unwrap_or(0));
+        self.grapples.first().is_some_and(|g| hits(g).is_some_and(|last: usize| g.tick > last))
+    }
+
     /// Advance the running throws.
     pub fn throw(&mut self) -> Event {
         let mut event = Event::None;
@@ -110,7 +120,7 @@ impl Fight {
         let mut offset = Vec2::ZERO;
         for point in positions {
             let at = point + offset;
-            offset += at.clamp_length_max(crate::fight::RADIUS) - at;
+            offset += at.clamp_length_max(self.radius) - at;
         }
         for (p, point) in [attacker, victim].into_iter().zip(positions) {
             self.players[p].reset_motion(point + offset);
