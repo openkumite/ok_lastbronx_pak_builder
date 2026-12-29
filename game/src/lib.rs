@@ -16,8 +16,9 @@ use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, SoundFile, button};
 use serde::Deserialize;
 
 pub const COUNT: usize = 9;
-// Portrait positions follow SEL_NA, independent of the converter's model order.
-pub const GRID: [usize; 8] = [4, 1, 6, 2, 7, 0, 3, 5];
+// Portrait positions follow SEL_NA, independent of the converter's model order:
+// Yusaku, Joe, Nagi, Tommy, Zaimoku, Yoko, Lisa, Kurosawa.
+pub const GRID: [usize; 8] = [4, 1, 2, 5, 7, 0, 6, 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
     Arcade,
