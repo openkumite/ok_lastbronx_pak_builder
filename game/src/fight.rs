@@ -1,7 +1,7 @@
 //! 60 Hz matches of two to four fighters. Resolve everyone against the same positions so simultaneous attacks can
 //! trade. Nothing here may depend on this computer: online, every player runs the same match from the same pads.
 //! Timing follows traces of the original: a move starts two ticks after its button and lands on tick start + 1.
-use crate::moves::{BLOCK, HISTORY, Move, Pounce, Reaction, SPEED, Style, TURN, UNIT, act, numpad};
+use crate::moves::{BLOCK, HISTORY, Move, Pounce, Reaction, SPEED, Style, TURN, UNIT, act, numpad, thud};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 use kumite_sdk::{Input, Key, button::*};
 use std::sync::Arc;
@@ -207,7 +207,7 @@ impl Player {
         if matches!(self.action, Action::Attack(_) | Action::Pounce) { self.locked } else { axis }
     }
     /// The running attack and its tick.
-    fn attack(&self) -> Option<(u8, u16)> {
+    pub fn attack(&self) -> Option<(u8, u16)> {
         match self.action {
             Action::Attack(id) => Some((id, self.frame)),
             Action::Air(_, Some((id, from))) => Some((id, self.frame - from + 1)),
@@ -493,7 +493,8 @@ pub struct Fight {
 #[derive(PartialEq, Eq, Debug)]
 pub enum Event {
     None,
-    Hit,
+    /// With its sound.
+    Hit(&'static str),
     Guard,
     Round,
     /// A round is over, won by this player.
@@ -855,7 +856,7 @@ impl Fight {
             let attacker = &mut self.players[i];
             attacker.combo = attacker.combo.saturating_add(1);
             attacker.chain = STUN;
-            sound = Event::Hit;
+            sound = Event::Hit(thud(full));
         }
         // Two fighters on the ground may overlap until one gets up.
         if pair.iter().all(|&i| before[i].down()) {
@@ -904,7 +905,7 @@ impl Fight {
         self.knock[i.min(p.foe)][i.max(p.foe)] += KNOCK * f32::from(damage);
         self.quiet = 0;
         self.impact = Some(Impact { point: rival.pos.extend(0.15).xzy(), blocked: false, age: 0 });
-        Some(Event::Hit)
+        Some(Event::Hit(thud(damage.into())))
     }
     fn fresh(&self) -> Self {
         let ids: Vec<_> = self.players.iter().map(|p| p.fighter).collect();

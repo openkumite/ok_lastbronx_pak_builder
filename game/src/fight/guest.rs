@@ -1,7 +1,7 @@
 //! A fighter of this game in a match with those of others. The one they face is known here only by what a `View` says
 //! of them, which the second player of the fight, a shadow, stands for.
 use super::*;
-use crate::moves::Blow;
+use crate::moves::{Blow, PARRY};
 use crate::{Catalog, Pick, view};
 use anyhow::{Context, Result, anyhow, ensure};
 use glam::{Mat3, Mat4, Quat};
@@ -248,9 +248,10 @@ impl Guest {
     }
     pub fn win(&mut self, at: Vec3, forward: Vec3) -> u32 {
         self.stand(at, forward);
-        // The disc does not say which of the three it is, nor whose words are whose. By the time of the fight.
+        // The disc does not say which of the three it is: by the time of the fight. Their words are among their sounds,
+        // which data converted before 0.5 has not.
         let n = self.fight.ticks % 3;
-        if self.data.voices > 0 {
+        if self.data.voices > 0 && self.style().action(act::VICTORY + n as u8).cues.is_empty() {
             self.calls.push((format!("voices/SR_{}W{}", self.data.code, n % self.data.voices + 1), 0.94));
         }
         self.show(self.style().id(act::VICTORY + n as u8)) + 60
@@ -376,6 +377,7 @@ impl Guest {
         let looks = matches!(p.action, Action::Stance(_)) && !self.shows;
         self.stomp = stomp;
         self.look = (self.look + if looks { TURNS } else { -TURNS }).clamp(0., 1.);
+        self.calls.extend(self.fight.heard(0));
     }
     fn wane(&mut self) {
         if let Some(i) = &mut self.fight.impact {
@@ -557,16 +559,13 @@ impl Guest {
 
     pub fn connected(&mut self, h: &Contact) {
         self.fight.impact = Some(Impact { point: h.point - Vec3::Y * self.floor, blocked: h.blocked, age: 0 });
-        self.calls.push(if h.blocked { ("sfx/GAME_10".into(), 0.64) } else { self.thud() });
+        self.calls.push((if h.blocked { PARRY } else { thud(h.attack.native_damage.max(0) as u16) }.into(), 0.88));
         if self.stomp.is_some() {
             self.stomp = Some(true);
         } else if let (Some(n), _) = self.blow() {
             let p = &mut self.fight.players[0];
             p.struck |= 1 << (n + 4);
         }
-    }
-    fn thud(&self) -> Call {
-        (format!("sfx/GAME_{:02}", self.fight.ticks % 4), 0.88)
     }
 
     pub fn hit(&mut self, h: &Contact, source: &View) {
@@ -646,11 +645,14 @@ impl Guest {
         let last = self.fight.grapples.clone();
         // Count what this tick takes.
         self.fight.players[1].hp = HEALTH;
-        if self.fight.throw() == Event::Hit {
+        if let Event::Hit(sound) = self.fight.throw() {
             let taken = f32::from(HEALTH - self.fight.players[1].hp);
             self.victim = (self.victim - (taken * POINT).round() as i32).max(0);
-            self.calls.push(self.thud());
+            if !sound.is_empty() {
+                self.calls.push((sound.into(), 0.88));
+            }
         }
+        self.calls.extend(self.fight.heard(0));
         let over = self.fight.grapples.is_empty();
         if over {
             // They stay as the throw left them until each goes on.

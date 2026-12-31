@@ -2,7 +2,7 @@
 //! in which the receiving fighter starts at the origin looking along +X.
 use crate::{
     fight::{Action, Event, Fight, Impact, Mode},
-    moves::UNIT,
+    moves::{Cue, UNIT, act, thud},
 };
 use glam::{Vec2, Vec3};
 use serde::Deserialize;
@@ -19,6 +19,9 @@ pub struct Pair {
     pub hits: Vec<[u16; 2]>,
     /// The attacker also ends up on the ground.
     pub down: bool,
+    /// Sounds and their ticks.
+    #[serde(default)]
+    pub cues: Vec<Cue>,
 }
 impl Pair {
     pub fn valid(&self) -> bool {
@@ -92,6 +95,19 @@ impl Fight {
         Some((&p.clips[actor], g.axis, p.frame(actor, g.tick)))
     }
 
+    /// What the last tick has to hear of player `i`, and how loud.
+    pub fn heard(&self, i: usize) -> Vec<(String, f32)> {
+        let (p, style) = (&self.players[i], &self.styles[i]);
+        let id = if p.action == Action::Pounce { Some((style.id(act::POUNCE), p.frame)) } else { p.attack() };
+        let moves = id.into_iter().flat_map(|(id, tick)| style.heard(id, tick)).map(|(f, v)| (f.to_string(), v));
+        let throw = self.grapples.iter().find(|g| g.attacker == i).and_then(|g| Some((self.pair(g)?, g.tick)));
+        // (its tick is the next one already)
+        let throws = throw.into_iter().flat_map(|(pair, tick)| {
+            pair.cues.iter().filter(move |c| usize::from(c.0) + 1 == tick).map(|c| (c.1.clone(), 0.9))
+        });
+        moves.chain(throws).collect()
+    }
+
     /// Whether the last blow of the first throw is done.
     pub fn landed(&self) -> bool {
         let hits = |g| Some(self.pair(g)?.hits.iter().filter(|h| h[0] > 0).map(|h| h[1].into()).max().unwrap_or(0));
@@ -115,7 +131,7 @@ impl Fight {
         let (attacker, victim, tick) = (g.attacker, g.victim, g.tick);
         let positions = [0, 1].map(|i| g.origin + g.axis.rotate(pair.position(i, tick)));
         let damage: u16 = pair.hits.iter().filter(|h| usize::from(h[1]) == tick).map(|h| h[0]).sum();
-        let (over, down) = (tick >= pair.frames, pair.down);
+        let (over, down, silent) = (tick >= pair.frames, pair.down, !pair.cues.is_empty());
         // Shift the whole pair off the boundary without separating the hands.
         let mut offset = Vec2::ZERO;
         for point in positions {
@@ -133,7 +149,8 @@ impl Fight {
             }
             self.quiet = 0;
             self.impact = Some(Impact { point: Vec3::new(b.pos.x, 0.8, b.pos.y), blocked: false, age: 0 });
-            *event = Event::Hit;
+            // (a throw says itself what to hear)
+            *event = Event::Hit(if silent { "" } else { thud(damage) });
         }
         if over {
             self.players[victim].set(Action::Lie);

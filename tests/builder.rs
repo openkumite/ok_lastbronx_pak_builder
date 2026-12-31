@@ -30,7 +30,7 @@ fn advertises_one_disc_and_embeds_the_sdk_game() {
     let [disc] = game.inputs else { panic!("one disc") };
     assert_eq!((game.id, disc.id, disc.required, disc.kind), ("lastbronx", "lastbronx", true, InputKind::Image));
     assert_eq!(game.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(game.data, 4);
+    assert_eq!(game.data, 5);
     assert_eq!(disc.optional.iter().map(|p| p.id).collect::<Vec<_>>(), ["music", "movies"]);
     let wasm = LastBronx.logic();
     assert!(wasm.starts_with(b"\0asm"));
@@ -91,7 +91,7 @@ fn verify(path: &Path, music: bool, movies: bool) -> Result<()> {
         ("images", 52),
         ("voices", 64),
         ("vfx", 52),
-        ("sfx", 37),
+        ("sfx", 117),
         ("music", if music { 22 } else { 0 }),
         ("movies", if movies { 10 } else { 0 }),
     ] {
@@ -107,6 +107,13 @@ fn verify(path: &Path, music: bool, movies: bool) -> Result<()> {
             assert!(style[part].as_array().is_some_and(|list| !list.is_empty()), "{part}");
         }
         assert!(style["throws"].as_object().is_some_and(|throws| throws.len() >= 3));
+        let moves = style["moves"].as_array().unwrap().iter().chain(style["throws"].as_object().unwrap().values());
+        let cues: Vec<_> = moves.filter_map(|m| m["cues"].as_array()).flatten().map(|c| &c[1]).collect();
+        assert!(cues.len() > 20);
+        for file in cues.into_iter().chain([&style["swing"]]) {
+            let path = format!("assets/{}.wav", file.as_str().unwrap());
+            assert!(names.contains(&path), "no sound {path}");
+        }
     }
     assert_eq!(rows("music").len(), if music { 22 } else { 0 });
     assert_eq!(rows("movies").len(), if movies { 10 } else { 0 });

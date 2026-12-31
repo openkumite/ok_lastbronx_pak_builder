@@ -315,10 +315,13 @@ impl Bronx {
             sdk::duck(game.paused);
             sdk::release_keys();
         }
+        if !game.paused {
+            (0..game.players.len()).flat_map(|i| game.heard(i)).for_each(|(file, volume)| play(&file, volume));
+        }
         match event {
             Event::None => {}
-            Event::Hit => play(&format!("sfx/GAME_{:02}", game.ticks % 4), 0.88),
-            Event::Guard => play("sfx/GAME_10", 0.64),
+            Event::Hit(sound) => play(sound, 0.88),
+            Event::Guard => play(moves::PARRY, 0.88),
             Event::Round => play("sfx/SELE_05", 0.48),
             Event::Finish(i) => {
                 play("sfx/GAME_03", 1.);

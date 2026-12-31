@@ -26,6 +26,7 @@ fn mock_style() -> std::sync::Arc<Style> {
         next: vec![],
         land: 0,
         pounce: None,
+        cues: vec![(0, "sfx/YOKO_00".into())],
     };
     let blow = |start, level, damage| vec![Blow { start, active: 3, level, parts: 1 << 15, damage }];
     let walk = |step: i32| Move { path: (0..41).map(|i| [i * step, 300 << 16, 0]).collect(), ..still(40) };
@@ -63,9 +64,17 @@ fn mock_style() -> std::sync::Arc<Style> {
         frames: 60,
         hits: vec![[40, 30]],
         down: false,
+        cues: vec![(30, "sfx/GAME_07".into())],
     };
     let throw = Command { buttons: 5, window: 6, steps: vec![0x7e, 0xffff], moves: [0x1001, 0] };
-    std::sync::Arc::new(Style { actions, commands: vec![throw], moves, throws: [(1, pair)].into(), spheres: vec![] })
+    std::sync::Arc::new(Style {
+        actions,
+        commands: vec![throw],
+        moves,
+        throws: [(1, pair)].into(),
+        spheres: vec![],
+        swing: "sfx/GAME_09".into(),
+    })
 }
 fn mock_fight(mode: Mode, ids: impl Into<Vec<usize>>) -> Fight {
     let style = mock_style();
@@ -145,6 +154,27 @@ fn a_follow_up_and_a_throw_come_out() {
         f.tick(&pads(5, 0));
     }
     assert_eq!(f.players[1].hp, HEALTH - 40);
+}
+
+#[test]
+fn a_blow_and_a_throw_are_heard_once() {
+    for (pad, sounds) in [(1, ["sfx/YOKO_00", "sfx/GAME_09", "sfx/GAME_06"]), (5, ["", "sfx/GAME_07", ""])] {
+        let mut f = close(Mode::Versus);
+        let mut heard = vec![];
+        for tick in 0..60 {
+            if let Event::Hit(sound) = f.tick(&pads(if tick < 8 { pad } else { 0 }, 0)) {
+                heard.push(sound.to_string());
+            }
+            heard.extend(f.heard(0).into_iter().map(|(file, _)| file));
+        }
+        heard.sort();
+        let mut sounds = sounds.map(String::from);
+        sounds.sort();
+        assert_eq!(
+            heard.iter().filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+            sounds.iter().filter(|s| !s.is_empty()).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

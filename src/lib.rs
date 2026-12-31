@@ -16,7 +16,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Last Bronx",
     version: env!("CARGO_PKG_VERSION"),
-    data: 4,
+    data: 5,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
