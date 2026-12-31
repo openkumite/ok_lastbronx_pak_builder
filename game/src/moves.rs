@@ -66,6 +66,20 @@ pub const SPEED: [[[f32; 2]; 4]; 8] = [
 /// Degrees a launch turns off the line between the fighters, by hit level.
 pub const TURN: [f32; 13] = [0., -11.2, 11.2, 0., -16.9, 16.9, 0., 0., 0., -22.5, 22.5, 0., 0.];
 
+/// A tick, and the sound to hear then.
+pub type Cue = (u16, String);
+
+/// The sound of a blow. The disc names one for each blow of a throw: 6 for the light ones, 7, and 8 for the heaviest.
+pub fn thud(damage: u16) -> &'static str {
+    match damage {
+        0..14 => "sfx/GAME_06",
+        14..30 => "sfx/GAME_07",
+        _ => "sfx/GAME_08",
+    }
+}
+/// ... and of a weapon that is stopped.
+pub const PARRY: &str = "sfx/GAME_12";
+
 #[derive(Clone, Deserialize)]
 pub struct Blow {
     pub start: u16,
@@ -152,6 +166,9 @@ pub struct Move {
     pub land: u16,
     #[serde(default)]
     pub pounce: Option<Pounce>,
+    /// Sounds and their ticks.
+    #[serde(default)]
+    pub cues: Vec<Cue>,
 }
 impl Move {
     pub fn last(&self) -> f32 {
@@ -273,8 +290,21 @@ pub struct Style {
     pub throws: BTreeMap<u8, crate::grapple::Pair>,
     /// Collision spheres: x, y, z and radius in 16.16 stage units, then the joint they follow.
     pub spheres: Vec<[i32; 5]>,
+    /// The sound of a swung weapon.
+    #[serde(default)]
+    pub swing: String,
 }
 impl Style {
+    /// What move `id` has to hear at its tick `tick`, and how loud.
+    pub fn heard(&self, id: u8, tick: u16) -> impl Iterator<Item = (&str, f32)> {
+        let m = self.get(id);
+        // (a move is first seen at its second tick)
+        let now = move |t: u16| t.max(2) == tick;
+        // The disc has no sound for the swing of an attack, only in the poses.
+        let swing = |b: &Blow| if b.parts >> 15 == 0 { "sfx/GAME_09" } else { self.swing.as_str() };
+        let swings = m.hits.iter().filter(move |b| now(b.start)).map(move |b| (swing(b), 0.6));
+        m.cues.iter().filter(move |c| now(c.0)).map(|c| (c.1.as_str(), 0.9)).chain(swings)
+    }
     /// The game indexes moves without checks, so reject bad data once at load.
     pub fn valid(&self, clips: usize) -> bool {
         let known = |id: usize| matches!(self.moves.get(id), Some(Some(_)));
@@ -341,6 +371,7 @@ impl Style {
             next: vec![],
             land: 0,
             pounce: None,
+            cues: Vec::new(),
         };
         self.moves.get(usize::from(id)).and_then(Option::as_ref).unwrap_or(&NONE)
     }

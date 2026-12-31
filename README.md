@@ -5,8 +5,8 @@ disc, MK-81078**. The game is a Rust reimplementation compiled to WebAssembly fo
 a BIOS or Saturn emulator. The builder reads graphics and tables from the disc and omits the original
 executables from the pak. Keep the resulting pak for your own use.
 
-This version uses pak data version 4. Rebuild earlier paks from the disc to include every fighter's full
-move list, command inputs, collision shapes and throws.
+This version uses pak data version 5. Rebuild earlier paks from the disc to hear the fighters' cries, their swings and
+blows, and to include every fighter's full move list, command inputs, collision shapes and throws.
 
 ## Build and play
 

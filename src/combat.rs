@@ -24,6 +24,18 @@ const TABLES: [[usize; 2]; 9] = [
     [0x0606_071d, 0x0606_11d8],
 ];
 const ACTIONS: usize = 0xb3;
+/// Per fighter: the file with the cries, and the effect that the poses with a swung weapon have.
+const SOUNDS: [(&str, u8); 9] = [
+    ("YOKO", 9),
+    ("JOE", 9),
+    ("NAGI", 9),
+    ("KURO", 10),
+    ("YUSAKU", 18),
+    ("TOMMY", 9),
+    ("LISA", 9),
+    ("ZAIMOKU", 22),
+    ("REDEYE", 9),
+];
 /// Per fighter: a word, then pointers to the collision spheres and to a byte table.
 const BODIES: usize = 0x0606_2d80;
 const DESCRIPTORS: usize = 0x0606_95b8;
@@ -41,6 +53,29 @@ fn path(m: &Motion) -> Vec<[i32; 3]> {
 fn index(d: &[u8], count: usize, offset: usize) -> Result<usize> {
     let rest = motion::bank(d.get(offset..).context("motion offset past the bank")?)?.len();
     count.checked_sub(rest).context("motion offset outside the bank")
+}
+
+/// What a move has to hear, up to `count` words from `at`: a tick, one of the effects, the fighter's cries or victory
+/// words, and which.
+fn cues(camf: &[u8], at: usize, count: usize, (cries, code): (&str, &str)) -> Result<Vec<(u16, String)>> {
+    let mut list = vec![];
+    for n in 0..count {
+        let word = u32(camf, at + 4 * n)?;
+        // (some have the first place empty)
+        if word == 0 && n > 0 {
+            break;
+        }
+        let id = word & 0xff;
+        let file = match word >> 8 & 0xff {
+            0 if word != 0 => format!("sfx/GAME_{id:02}"),
+            1 => format!("sfx/{cries}_{id:02}"),
+            4 => format!("voices/SR_{code}W{}", id + 1),
+            // Two of RED EYE's are in none of the banks.
+            _ => continue,
+        };
+        list.push(((word >> 16) as u16, file));
+    }
+    Ok(list)
 }
 
 /// Collision spheres as [x, y, z, radius, joint] in the joint's own space.
@@ -84,6 +119,7 @@ pub fn read(files: &mut Files) -> Result<Value> {
     let mut roster = vec![];
     for (i, (f, [actions, list])) in FIGHTERS.iter().zip(TABLES).enumerate() {
         let code = f.code;
+        let (cries, swing) = SOUNDS[i];
         let camf = files.read(&format!("MAIN/CAMF{}.BIN", i + 1))?;
         let bas = files.read(&format!("MAIN/{code}_BAS.BIN"))?;
         let pair = files.read(&format!("MAIN/{code}_{code}.BIN"))?;
@@ -112,6 +148,15 @@ pub fn read(files: &mut Files) -> Result<Value> {
             let (kind, flags, frames) = (u32(&camf, r)?, u32(&camf, r + 4)?, u32(&camf, r + 12)?);
             ensure!(kind < 16 && (1..=2000).contains(&frames), "unexpected record for {code} move {id:#x}");
             let mut v = json!({"clip":clip,"kind":kind,"flags":flags,"frames":frames,"path":path(m)});
+            let heard = match kind {
+                1..=3 => cues(&camf, r + 16 + 16 * kind as usize, 4, (cries, code))?,
+                11 => cues(&camf, r + 20, 8, (cries, code))?,
+                12 => cues(&camf, r + 52, 4, (cries, code))?,
+                _ => vec![],
+            };
+            if !heard.is_empty() {
+                v["cues"] = json!(heard);
+            }
             if matches!(kind, 1..=3) {
                 // A second hit repeats the timing block, counted from the end of the first.
                 let mut from = 0;
@@ -148,10 +193,18 @@ pub fn read(files: &mut Files) -> Result<Value> {
                     "damage":u16(&camf, r + 26)?,"moves":moves});
             }
             if kind == 9 {
-                let hits: Vec<_> = (0..3)
-                    .map(|n| Ok([u16(&camf, r + 24 + 16 * n)?, u16(&camf, r + 26 + 16 * n)?]))
-                    .collect::<Result<Vec<_>>>()?;
-                throws.push((clip, hits, frames));
+                let mut heard = cues(&camf, r + 104, 8, (cries, code))?;
+                let mut hits = vec![];
+                for n in 0..5 {
+                    let h = r + 24 + 16 * n;
+                    let (damage, tick, sound) = (u16(&camf, h)?, u16(&camf, h + 2)?, u32(&camf, h + 4)?);
+                    hits.push([damage, tick]);
+                    // (30 is in none of the banks)
+                    if (1..30).contains(&sound) {
+                        heard.push((tick, format!("sfx/GAME_{sound:02}")));
+                    }
+                }
+                throws.push((clip, hits, frames, heard));
             }
             moves[id] = v;
         }
@@ -170,20 +223,20 @@ pub fn read(files: &mut Files) -> Result<Value> {
             let n = index(&pair, partners.len(), entry(clips, c as usize + 1)?)?;
             let clip = *order.get(n).context("missing throw")?;
             let (a, b) = (motions.get(clip).context("missing throw")?, partners.get(n).context("missing reaction")?);
-            let (_, hits, frames) =
+            let (_, hits, frames, heard) =
                 throws.iter().find(|t| t.0 == clip).with_context(|| format!("{code} throw {c:#x}"))?;
             ensure!((20..=360).contains(&a.frames) && (20..=360).contains(&b.frames), "unexpected throw length");
             // Some throws leave the attacker on the ground too.
             let down = a.pos[1].last().is_some_and(|&y| y < 120 * 65536);
             pairs.insert(
                 c.to_string(),
-                json!({"clips":[format!("BAS_{clip:03}"),format!("{code}_{n:03}")],"hits":hits,"frames":frames,"down":down,"paths":[path(a),path(b)]}),
+                json!({"clips":[format!("BAS_{clip:03}"),format!("{code}_{n:03}")],"hits":hits,"frames":frames,"down":down,"cues":heard,"paths":[path(a),path(b)]}),
             );
         }
         let actions = exe.get(actions - BASE..actions - BASE + ACTIONS).context("missing action table")?;
         ensure!(actions.iter().all(|&m| usize::from(m) < count), "unexpected action table for {code}");
         roster.push(
-            json!({"actions":actions,"commands":commands,"moves":moves,"throws":pairs,"spheres":spheres(&exe, i)?}),
+            json!({"actions":actions,"commands":commands,"moves":moves,"throws":pairs,"spheres":spheres(&exe, i)?,"swing":format!("sfx/GAME_{swing:02}")}),
         );
     }
     Ok(roster.into())
